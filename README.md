@@ -1,79 +1,84 @@
 # Antigravity Quota Pool Monitor
 
-Self-hosted multi-account quota monitor for **Google Antigravity (`agy`)**:
-- **Home Server (`server/` + `web/`):** 1 Docker container (`node:24-alpine`), zero backend dependencies (`node:http` + `node:sqlite`), React + Recharts dashboard, SSE realtime updates, Anomaly Guard, Burn Rate forecasts, and Telegram Bot alerts.
-- **Windows Push Agent (`agent/`):** Stateless zero-dependency Node.js script polling `agy -p "/usage" --output-format json` (`0` tokens) every 5 minutes via Windows Task Scheduler.
+Hướng dẫn cài đặt **Windows Push Agent** trên máy mới để đồng bộ quota `agy` (`0` token) tự động mỗi 5 phút lên Home Server, chạy ngầm hoàn toàn không nháy cửa sổ qua `agent\run-hidden.exe`.
 
 ---
 
-## 1. Deploy Server (Linux Home Server + Docker Compose)
+## 1. Yêu cầu trước khi cài
 
-1. Copy this folder to your Home Server and create `.env`:
-   ```bash
-   cp .env.example .env
-   ```
-2. Edit `.env`:
-   - `INGEST_API_KEY`: set a long random secret (shared with Windows `agent/.env`).
-   - `HOST_PORT`: host port exposed by Docker Compose (default `4789`, mapped to container port `4789`).
-   - `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`: optional, for low-quota / anomaly / reset-ready alerts (create bot via `@BotFather`, get chat ID via `@userinfobot`).
-   - `DASHBOARD_URL`: URL you use over Tailscale/VPN/Cloudflare Access (shown inside Telegram alerts).
-   - `TZ_DISPLAY`: IANA timezone used in Telegram messages (default `Asia/Ho_Chi_Minh`).
-   *(SQLite is persisted in the Docker named volume `quota-data` at `/data/quota.db`.)*
-3. Start the container:
-   ```bash
-   docker compose up -d --build
-   ```
-4. Open `http://<home-server-ip>:4789` (or your private domain) and click **Settings → Send Test Telegram Alert** to verify Telegram.
+- **Windows 10/11** với PowerShell và .NET Framework mặc định của Windows (`csc.exe`, có sẵn).
+- **Node.js 24+** (`node -v`).
+- **`agy` CLI** đã cài và đăng nhập tài khoản Google (`agy -p "/usage" --output-format json`).
+- Đã kết nối mạng nội bộ (Tailscale / VPN) tới Home Server. Kiểm tra nhanh bằng PowerShell:
+  ```powershell
+  Invoke-RestMethod http://<server-ip>:4789/health
+  ```
+  *(Kết quả `ok : True` là thông mạng.)*
 
 ---
 
-## 2. Install Windows Push Agent
+## 2. Cài đặt trên máy Windows mới
 
-1. Copy `agent\.env.example` to `agent\.env`:
+1. Clone repo về máy:
+   ```powershell
+   git clone https://github.com/rhy911/agy-quota-monitor.git
+   cd agy-quota-monitor
+   ```
+2. Tạo file cấu hình `agent\.env`:
    ```powershell
    Copy-Item .\agent\.env.example .\agent\.env
    ```
-2. Set `SERVER_URL` (e.g. `https://quota.your-tailnet.ts.net` or `http://192.168.x.x:4789`), `API_KEY` (must match `INGEST_API_KEY`), and optionally `DEVICE_NAME` (defaults to the PC hostname — useful when running the agent on 2+ machines in parallel).
-3. Test manual sync by double-clicking `agent\push-now.bat` (or running `node .\agent\push-agent.mjs`).
-4. Enable background 5-minute sync on logon (run in an elevated Administrator PowerShell):
+   Mở `agent\.env` và điền:
+   - `SERVER_URL`: địa chỉ Home Server (vd `http://<server-ip>:4789` hoặc domain Tailscale/VPN).
+   - `API_KEY`: khóa bí mật khớp với `INGEST_API_KEY` đang cấu hình trên server.
+   - `DEVICE_NAME` *(tuỳ chọn)*: tên hiển thị của máy trên Dashboard & Telegram (mặc định lấy tên máy Windows `hostname`; nên đặt rõ như `Laptop`, `PC-CongTy` khi dùng nhiều máy).
+   - `AGY_BIN` *(tuỳ chọn)*: chỉ cần đặt nếu `agy` không nằm trong `PATH`.
+3. Test đẩy dữ liệu lần đầu:
+   ```powershell
+   node .\agent\push-agent.mjs
+   ```
+   *(hoặc nhấp đúp `agent\push-now.bat`)*. Lần đầu trên máy mới sẽ trả về `OK (pending)` — mở Dashboard hoặc `/pending` trên Telegram để gắn máy này với tài khoản đang đăng nhập (hoặc tạo tài khoản mới).
+4. Cài chạy ngầm tự động mỗi 5 phút & tự khởi động khi đăng nhập Windows — mở **PowerShell (Run as Administrator)** và chạy:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\agent\install-agent.ps1
    ```
-   To remove the scheduled task later:
+   Script sẽ tự biên dịch launcher GUI `agent\run-hidden.exe` (`CreateNoWindow`, không nháy cửa sổ), đăng ký Scheduled Task `AgyQuotaPushAgent` và chạy đồng bộ ngay lập tức.
+5. Kiểm tra task hoạt động (đợi ~10 giây):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\agent\uninstall-agent.ps1
+   Get-ScheduledTaskInfo -TaskName AgyQuotaPushAgent | Select-Object LastRunTime, LastTaskResult, NextRunTime
    ```
-
-> **Multi-device behavior:** Each device tracks its own active account in the **Devices** bar, detects silent account switches automatically when another known account shares an active `reset_time` fingerprint, and holds ambiguous/new-device snapshots in device-scoped **Pending**.
-
----
-
-## 3. Local Development & Tests
-
-```powershell
-# Backend tests (Node 24+)
-node --test .\server\test\core.test.mjs
-
-# Run backend locally (serves built web/dist if present)
-$env:INGEST_API_KEY="dev-secret"
-$env:DATA_DIR=".\data"
-node .\server\src\index.mjs
-
-# Frontend dev server with /api proxy to :4789
-cd .\web
-npm install
-npm run dev
-```
+   `LastTaskResult` bằng **`0`** là thành công.
 
 ---
 
-## 4. Telegram Bot Commands & Quick Buttons
+## 3. Sử dụng hàng ngày & Multi-device
 
-When `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set, the server connects via Long Polling (`getUpdates`, no public webhook needed) and registers:
+- **Nhiều máy chạy song song:** Mỗi máy tự quản lý tài khoản đang active riêng trong thanh **Thiết bị (Devices)** trên Dashboard; hai máy có thể tạm dùng chung 1 tài khoản mà không báo bất thường.
+- **Đổi tài khoản Google trên máy:**
+  - Nếu tài khoản mới đã có chu kỳ `reset_time` hoạt động trong pool, hệ thống tự nhận diện và chuyển âm thầm (không gửi cảnh báo làm phiền).
+  - Nếu tài khoản mới chưa kích hoạt (100%) hoặc chưa có trong pool, chạy `agent\push-now.bat` để đẩy ngay rồi chọn/tạo tài khoản 1 chạm trên Dashboard hoặc Telegram (`/pending`).
+- **Cập nhật agent trên máy này:** Chạy `git pull`, sau đó chạy lại `install-agent.ps1` bằng **PowerShell (Run as Administrator)** nếu script cài đặt có thay đổi.
+- **Gỡ task chạy ngầm:** Chạy bằng **PowerShell (Run as Administrator)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\agent\uninstall-agent.ps1
+  ```
 
-- `/status` (or `/usage [name]`): current quota `%`, burn rate, and last sync time for all accounts.
-- `/reset`: sorted reset date/time and countdown for all accounts.
-- `/bonusreset [all|gemini|claude|5h|weekly]`: apply a provider bonus reset across the entire pool (also auto-detected with 1-tap Undo).
-- `/alerts [on|off|all|inactive]`: toggle automatic alerts and choose whether reset notifications fire for **all accounts** (default) or **inactive only**.
-- `/pending`: inspect and resolve held anomaly snapshots directly from Telegram inline buttons.
-- `/help`: show command list.
+---
+
+## 4. Lệnh Telegram Bot & nút bấm nhanh
+
+- `/status` (hoặc `/usage [tên]`): Xem `%` quota, tốc độ đốt và thời điểm đồng bộ cuối (kèm danh sách thiết bị khi có > 1 máy).
+- `/reset`: Lịch reset và đếm ngược của toàn bộ tài khoản.
+- `/bonusreset [all|gemini|claude|5h|weekly]`: Đánh dấu quà tặng reset cho cả pool (có nút Hoàn tác 1 chạm).
+- `/alerts [on|off|all|inactive]`: Bật/tắt cảnh báo và chọn phạm vi báo reset (reset 5h chỉ báo khi trước reset `< 90%`).
+- `/pending`: Xem và gán snapshot chờ duyệt trực tiếp bằng nút bấm.
+- `/help`: Hiển thị hướng dẫn lệnh.
+
+---
+
+## 5. Xử lý sự cố nhanh
+
+- **Không kết nối được server / timeout:** Kiểm tra Tailscale/VPN đã bật chưa và thử `Invoke-RestMethod http://<server-ip>:4789/health`.
+- **Lỗi `ERROR running agy CLI`:** Chạy `where.exe agy` để kiểm tra `agy` có trong `PATH` không; nếu không, điền đường dẫn tuyệt đối vào `AGY_BIN` trong `agent\.env` (vd `C:\Users\<user>\AppData\Local\agy\bin\agy.exe`).
+- **Lỗi `Access is denied` khi chạy `install-agent.ps1` / `uninstall-agent.ps1`:** Mở PowerShell bằng quyền **Run as Administrator** rồi chạy lại.
+- **`LastTaskResult` khác `0` hoặc quá lâu không cập nhật:** Chạy tay `node .\agent\push-agent.mjs` để xem thông báo lỗi chi tiết (thường do sai `API_KEY`, chưa đăng nhập `agy`, hoặc mất kết nối server).
