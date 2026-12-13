@@ -1,14 +1,14 @@
 # Antigravity Quota Pool Monitor
 
-Hướng dẫn cài đặt **Windows Push Agent** trên máy mới để đồng bộ quota `agy` (`0` token) tự động mỗi 5 phút lên Home Server, chạy ngầm hoàn toàn không nháy cửa sổ qua `agent\run-hidden.exe`.
+Hướng dẫn cài đặt **Windows Push Agent** trên máy mới để đồng bộ quota `agy` (`0` token) tự động mỗi 5 phút lên Home Server, chạy ngầm hoàn toàn trong **Windows Session 0 (`S4U`)** nên không bao giờ nháy cửa sổ lên màn hình.
 
 ---
 
 ## 1. Yêu cầu trước khi cài
 
-- **Windows 10/11** với PowerShell và .NET Framework mặc định của Windows (`csc.exe`, có sẵn).
+- **Windows 10/11** với PowerShell.
 - **Node.js 24+** (`node -v`).
-- **`agy` CLI** đã cài và đăng nhập tài khoản Google (`agy -p "/usage" --output-format json`).
+- **`agy` CLI** đã cài và đăng nhập tài khoản Google (`agy usage --json`).
 - Đã kết nối mạng nội bộ (Tailscale / VPN) tới Home Server. Kiểm tra nhanh bằng PowerShell:
   ```powershell
   Invoke-RestMethod http://<server-ip>:4789/health
@@ -42,7 +42,7 @@ Hướng dẫn cài đặt **Windows Push Agent** trên máy mới để đồng
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\agent\install-agent.ps1
    ```
-   Script sẽ tự biên dịch launcher GUI `agent\run-hidden.exe` (`CreateNoWindow`, không nháy cửa sổ), đăng ký Scheduled Task `AgyQuotaPushAgent` và chạy đồng bộ ngay lập tức.
+   Script đăng ký Scheduled Task `AgyQuotaPushAgent` chạy dưới chế độ nền Session 0 (`S4U`, tách biệt hoàn toàn khỏi desktop nên không nháy cửa sổ Terminal) và đồng bộ ngay lập tức.
 5. Kiểm tra task hoạt động (đợi ~10 giây):
    ```powershell
    Get-ScheduledTaskInfo -TaskName AgyQuotaPushAgent | Select-Object LastRunTime, LastTaskResult, NextRunTime

@@ -7,4 +7,3 @@ agent/.env
 *.db
 *.db-wal
 *.db-shm
-agent/run-hidden.exe
