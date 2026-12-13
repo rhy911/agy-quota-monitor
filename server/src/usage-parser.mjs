@@ -39,9 +39,12 @@ export const BONUS_PRESETS = {
 };
 
 export function resolveBonusBucketIds({ buckets, preset } = {}) {
-  if (Array.isArray(buckets) && buckets.length > 0) {
+  if (buckets !== undefined) {
+    if (!Array.isArray(buckets) || buckets.length === 0) {
+      throw new ValidationError('Invalid bucket IDs for bonus reset');
+    }
     const unique = [...new Set(buckets.filter((id) => BUCKET_BY_ID.has(id)))];
-    if (unique.length !== buckets.length || unique.length === 0) {
+    if (unique.length !== buckets.length) {
       throw new ValidationError('Invalid bucket IDs for bonus reset');
     }
     return unique;

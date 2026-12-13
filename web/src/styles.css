@@ -393,6 +393,46 @@ select {
   margin-bottom: 22px;
 }
 
+.devices-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.device-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+}
+
+.device-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.device-info strong {
+  color: var(--text);
+  font-size: 0.88rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-select {
+  max-width: 170px;
+  min-width: 120px;
+}
+
 @media (min-width: 720px) {
   .cards-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -462,6 +502,13 @@ select {
   position: relative;
   z-index: 1;
   flex-shrink: 0;
+}
+
+.card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .card-note {
@@ -620,22 +667,6 @@ select {
 .burn-title {
   display: block;
   margin-bottom: 3px;
-}
-
-.burn-title-0 {
-  color: var(--chart-1);
-}
-
-.burn-title-1 {
-  color: var(--chart-2);
-}
-
-.burn-title-2 {
-  color: var(--chart-3);
-}
-
-.burn-title-3 {
-  color: var(--chart-4);
 }
 
 .burn-idle {

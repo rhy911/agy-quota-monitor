@@ -3,7 +3,6 @@ import { BUCKETS, BUCKET_BY_ID } from './usage-parser.mjs';
 const RESET_TOLERANCE_MS = 2 * 60 * 1000;
 const UPWARD_FRACTION_TOLERANCE = 0.02;
 const BONUS_RESET_MIN_FRACTION = 0.99;
-const BONUS_PREV_MAX_FRACTION = 0.97;
 
 /**
  * Detects mid-cycle jumps or reset-time shifts that indicate either a switched
@@ -45,7 +44,9 @@ export function detectAnomaly(prevSnapshot, nextSnapshot, nowIso = new Date().to
 
     if (reason) {
       reasons.push(reason);
-      const jumpedToFull = prevFrac < BONUS_PREV_MAX_FRACTION && nextFrac >= BONUS_RESET_MIN_FRACTION;
+      const jumpedToFull =
+        nextFrac >= BONUS_RESET_MIN_FRACTION &&
+        (nextReset === null || nextFrac > prevFrac + UPWARD_FRACTION_TOLERANCE);
       if (jumpedToFull) {
         bonusResetBuckets.push(bucket.id);
       } else {
@@ -60,6 +61,33 @@ export function detectAnomaly(prevSnapshot, nextSnapshot, nowIso = new Date().to
     bonusResetBuckets,
     nonBonusAnomaly,
   };
+}
+
+/**
+ * Returns true if two snapshots share at least one non-null reset_time within tolerance.
+ */
+export function sharesNonNullResetTime(snapA, snapB) {
+  if (!snapA || !snapB) return false;
+  return BUCKETS.some((bucket) => {
+    const a = snapA[bucket.resetKey];
+    const b = snapB[bucket.resetKey];
+    if (!a || !b) return false;
+    return Math.abs(Date.parse(a) - Date.parse(b)) <= RESET_TOLERANCE_MS;
+  });
+}
+
+/**
+ * Returns the unique other account whose latest snapshot shares at least one
+ * active reset_time fingerprint and accepts the incoming snapshot without anomaly.
+ */
+export function findFingerprintMatch(otherAccounts, incomingSnapshot, nowIso = new Date().toISOString()) {
+  const matches = otherAccounts.filter(
+    ({ latestSnapshot }) =>
+      latestSnapshot &&
+      sharesNonNullResetTime(latestSnapshot, incomingSnapshot) &&
+      !detectAnomaly(latestSnapshot, incomingSnapshot, nowIso).isAnomaly,
+  );
+  return matches.length === 1 ? matches[0].account : null;
 }
 
 /**

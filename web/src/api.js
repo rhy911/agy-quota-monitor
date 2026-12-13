@@ -1,10 +1,7 @@
-async function request(path, { headers, ...rest } = {}) {
+async function request(path, init = {}) {
   const res = await fetch(path, {
-    ...rest,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(headers ?? {}),
-    },
+    ...init,
+    headers: { 'Content-Type': 'application/json' },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -19,6 +16,8 @@ export const api = {
   createAccount: (payload) => request('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
   updateAccount: (id, payload) => request(`/api/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteAccount: (id) => request(`/api/accounts/${id}`, { method: 'DELETE' }),
+  updateDevice: (id, payload) => request(`/api/devices/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteDevice: (id) => request(`/api/devices/${id}`, { method: 'DELETE' }),
   resolvePending: (id, payload) => request(`/api/pending/${id}/resolve`, { method: 'POST', body: JSON.stringify(payload) }),
   triggerBonusReset: (payload) => request('/api/bonus-resets', { method: 'POST', body: JSON.stringify(payload) }),
   undoBonusReset: (id) => request(`/api/bonus-resets/${id}/undo`, { method: 'POST', body: '{}' }),

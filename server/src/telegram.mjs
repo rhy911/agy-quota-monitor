@@ -74,7 +74,7 @@ function alertsKeyboard(enabled, scope) {
   };
 }
 
-function pendingKeyboard(pendingId, accounts = [], bonusBuckets = []) {
+function pendingKeyboard(pendingId, accounts = [], bonusBuckets = [], canConfirmActive = true) {
   const rows = [];
   if (Array.isArray(bonusBuckets) && bonusBuckets.length > 0) {
     rows.push([{ text: '🎁 Quà Reset (áp dụng cả Pool)', callback_data: `pb:${pendingId}` }]);
@@ -88,10 +88,12 @@ function pendingKeyboard(pendingId, accounts = [], bonusBuckets = []) {
       })),
     );
   }
-  rows.push([
-    { text: '📌 Giữ Active', callback_data: `pc:${pendingId}` },
-    { text: '🗑️ Bỏ qua', callback_data: `pd:${pendingId}` },
-  ]);
+  const bottomRow = [];
+  if (canConfirmActive) {
+    bottomRow.push({ text: '📌 Giữ Active', callback_data: `pc:${pendingId}` });
+  }
+  bottomRow.push({ text: '🗑️ Bỏ qua', callback_data: `pd:${pendingId}` });
+  rows.push(bottomRow);
   return { inline_keyboard: rows };
 }
 
@@ -147,13 +149,24 @@ function renderStatus(state, nowMs, filter = '') {
   const lines = [`📊 TÌNH TRẠNG QUOTA (${formatVnTime(new Date(nowMs).toISOString())})`];
   lines.push(`Đồng bộ cuối: ${formatAgo(state.lastIngestAt, nowMs)}`);
 
+  if (state.devices?.length > 1) {
+    const devSummary = state.devices
+      .map((d) => `${d.name}${d.active_account_name ? `→${d.active_account_name}` : ''} (${formatAgo(d.last_seen_at, nowMs)})`)
+      .join(', ');
+    lines.push(`🖥️ Thiết bị: ${devSummary}`);
+  }
+
   if (state.pending.length > 0) {
     lines.push(`⚠️ Đang có ${state.pending.length} snapshot nghi đổi account chờ duyệt (/pending).`);
   }
 
   for (const acc of accounts) {
     const icon = acc.is_active ? '🟢' : '⚪';
-    const tag = acc.is_active ? ' [ACTIVE]' : '';
+    const tag = acc.activeDevices?.length
+      ? ` [${acc.activeDevices.map((d) => d.name).join(', ')}]`
+      : acc.is_active
+        ? ' [ACTIVE]'
+        : '';
     const note = acc.note ? ` (${acc.note})` : '';
     lines.push('', `${icon} ${acc.name}${tag}${note}`);
 
@@ -260,6 +273,14 @@ function renderAlerts(db, state) {
   ].join('\n');
 }
 
+function canConfirmPending(item, accounts) {
+  return Boolean(item?.device_id ? item.device_active_account_id : accounts.some((a) => a.is_active));
+}
+
+function resetKeySlot(resetTime) {
+  return Math.round(Date.parse(resetTime) / 600_000);
+}
+
 function renderPending(state, dashboardUrl) {
   if (!state.pending || state.pending.length === 0) {
     return {
@@ -272,6 +293,7 @@ function renderPending(state, dashboardUrl) {
   const p = item.payload;
   const lines = [
     `⚠️ SNAPSHOT CHỜ DUYỆT (${state.pending.length})`,
+    ...(item.device_name ? [`🖥️ Thiết bị: ${item.device_name}`] : []),
     `Lý do: ${item.reason}`,
     `Nhận lúc: ${formatVnTime(item.polled_at)}`,
     `• Gemini 5h: ${pct(p.gemini_5h)} | Weekly: ${pct(p.gemini_weekly)}`,
@@ -281,7 +303,12 @@ function renderPending(state, dashboardUrl) {
 
   return {
     text: lines.join('\n'),
-    reply_markup: pendingKeyboard(item.id, state.accounts, item.bonus_buckets),
+    reply_markup: pendingKeyboard(
+      item.id,
+      state.accounts,
+      item.bonus_buckets,
+      canConfirmPending(item, state.accounts),
+    ),
   };
 }
 
@@ -392,22 +419,32 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
     if (!isConfigured()) {
       return { sent: false, skipped: 'unconfigured' };
     }
-    if (db.hasAlertSent(alertKey)) {
+    if (!db.claimAlertSent(alertKey)) {
       return { sent: false, skipped: 'duplicate' };
     }
 
-    await sendRaw(text, extra);
-    db.markAlertSent(alertKey);
-    return { sent: true };
+    try {
+      await sendRaw(text, extra);
+      return { sent: true };
+    } catch (err) {
+      db.deleteAlertSent(alertKey);
+      throw err;
+    }
+  }
+
+  function isAccountActive(devices, account) {
+    return devices.length > 0 ? devices.some((d) => d.active_account_id === account.id) : account.is_active === 1;
   }
 
   function resetThresholdForBucket(bucket) {
     return bucket.id.endsWith('-5h') ? 0.9 : 0.99;
   }
 
-  async function sendResetAlert(db, account, bucket, resetTime, prevFrac) {
-    const alertKey = `reset:${account.id}:${bucket.id}:${resetTime}`;
-    const activeTag = account.is_active === 1 ? ' (đang dùng)' : '';
+  async function sendResetAlert(db, account, bucket, resetTime, prevFrac, devices) {
+    const alertKey = `reset:${account.id}:${bucket.id}:${resetKeySlot(resetTime)}`;
+    const devNames = devices.filter((d) => d.active_account_id === account.id).map((d) => d.name);
+    const activeTag =
+      devNames.length > 0 ? ` (${devNames.join(', ')})` : isAccountActive(devices, account) ? ' (đang dùng)' : '';
     const prevText = prevFrac != null ? ` (trước đó ${pct(prevFrac)})` : '';
     const linkLine = dashboardUrl ? `\nDashboard: ${dashboardUrl}` : '';
     const text = `✅ [Đã Reset Quota] ${account.name}${activeTag} — ${bucket.label}${prevText} đã qua mốc reset (${formatVnTime(resetTime)}), sẵn sàng sử dụng.${linkLine}`;
@@ -443,6 +480,16 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
 
     const nowMs = nowFn();
 
+    async function runBonusPreset(preset) {
+      const bucketIds = resolveBonusBucketIds({ preset });
+      const br = await applyBonusReset({ bucketIds, source: 'manual', skipTelegramNotify: true });
+      const namesText = br.affectedAccounts.length ? br.affectedAccounts.join(', ') : 'không có tài khoản nào cần reset';
+      return {
+        text: `🎁 Đã kích hoạt Quà Reset (${formatBucketNames(bucketIds)}) cho: ${namesText}.`,
+        replyMarkup: bonusUndoKeyboard(br.event.id),
+      };
+    }
+
     if (cb) {
       const data = String(cb.data ?? '');
       const messageId = cb.message?.message_id;
@@ -453,138 +500,132 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
         return { handled: true, type: 'callback', data };
       }
 
-      if (data === 'cmd:status') {
-        return reply(renderStatus(buildState(), nowMs), mainKeyboard(), 'Đã cập nhật');
+      async function notFound(toast) {
+        await answerCallback(cb.id, toast);
+        return { handled: true, type: 'callback', data, notFound: true };
       }
 
-      if (data === 'cmd:reset') {
-        return reply(renderResetSchedule(buildState(), nowMs), mainKeyboard(), 'Đã tải lịch reset');
-      }
-
-      if (data === 'cmd:alerts') {
-        const state = buildState();
-        return reply(renderAlerts(db, state), alertsKeyboard(isAlertsEnabled(db), getResetAlertScope(db)));
-      }
-
-      if (data === 'cmd:pending') {
-        const view = renderPending(buildState(), dashboardUrl);
-        return reply(view.text, view.reply_markup);
-      }
-
-      const bonusPendingMatch = data.match(/^pb:(\d+)$/);
-      if (bonusPendingMatch) {
-        const pendingId = Number(bonusPendingMatch[1]);
-        const res = await resolvePending(pendingId, { action: 'bonus_reset', skipTelegramNotify: true });
-        if (res.notFound) {
-          await answerCallback(cb.id, 'Snapshot này đã được xử lý trước đó.');
-          return { handled: true, type: 'callback', data, notFound: true };
+      try {
+        if (data === 'cmd:status') {
+          return await reply(renderStatus(buildState(), nowMs), mainKeyboard(), 'Đã cập nhật');
         }
-        const namesText = res.affectedAccounts?.length ? res.affectedAccounts.join(', ') : 'Pool';
-        return reply(
-          `🎁 Đã áp dụng Quà Reset (${formatBucketNames(res.buckets)}) cho: ${namesText}.`,
-          bonusUndoKeyboard(res.eventId),
-          'Đã reset cả pool',
-        );
-      }
 
-      const undoMatch = data.match(/^bu:(\d+)$/);
-      if (undoMatch) {
-        const eventId = Number(undoMatch[1]);
-        const res = await undoBonusReset(eventId);
-        if (res.notFound) {
-          await answerCallback(cb.id, 'Đợt reset này đã được hoàn tác trước đó.');
-          return { handled: true, type: 'callback', data, notFound: true };
+        if (data === 'cmd:reset') {
+          return await reply(renderResetSchedule(buildState(), nowMs), mainKeyboard(), 'Đã tải lịch reset');
         }
-        if (res.pendingId) {
-          return reply(
-            `↩️ Đã hoàn tác Quà Reset #${eventId} (${res.restoredCount} snapshot).\nSnapshot gốc đã chuyển về Chờ duyệt — chọn đúng tài khoản bên dưới:`,
-            pendingKeyboard(res.pendingId, buildState().accounts, []),
+
+        if (data === 'cmd:alerts') {
+          const state = buildState();
+          return await reply(renderAlerts(db, state), alertsKeyboard(isAlertsEnabled(db), getResetAlertScope(db)));
+        }
+
+        if (data === 'cmd:pending') {
+          const view = renderPending(buildState(), dashboardUrl);
+          return await reply(view.text, view.reply_markup);
+        }
+
+        const bonusPendingMatch = data.match(/^pb:(\d+)$/);
+        if (bonusPendingMatch) {
+          const pendingId = Number(bonusPendingMatch[1]);
+          const res = await resolvePending(pendingId, { action: 'bonus_reset', skipTelegramNotify: true });
+          if (res.notFound) return notFound('Snapshot này đã được xử lý trước đó.');
+          const namesText = res.affectedAccounts?.length ? res.affectedAccounts.join(', ') : 'Pool';
+          return await reply(
+            `🎁 Đã áp dụng Quà Reset (${formatBucketNames(res.buckets)}) cho: ${namesText}.`,
+            bonusUndoKeyboard(res.eventId),
+            'Đã reset cả pool',
+          );
+        }
+
+        const undoMatch = data.match(/^bu:(\d+)$/);
+        if (undoMatch) {
+          const eventId = Number(undoMatch[1]);
+          const res = await undoBonusReset(eventId);
+          if (res.notFound) return notFound('Đợt reset này đã được hoàn tác trước đó.');
+          if (res.pendingId) {
+            const state = buildState();
+            const recreated = db.getPendingById(res.pendingId);
+            const devSuffix = recreated?.device_name ? ` trên ${recreated.device_name}` : '';
+            return await reply(
+              `↩️ Đã hoàn tác Quà Reset #${eventId} (${res.restoredCount} snapshot).\nSnapshot gốc${devSuffix} đã chuyển về Chờ duyệt — chọn đúng tài khoản bên dưới:`,
+              pendingKeyboard(res.pendingId, state.accounts, [], canConfirmPending(recreated, state.accounts)),
+              'Đã hoàn tác',
+            );
+          }
+          return await reply(
+            `↩️ Đã hoàn tác Quà Reset #${eventId} (khôi phục ${res.restoredCount} snapshot).`,
+            mainKeyboard(),
             'Đã hoàn tác',
           );
         }
-        return reply(
-          `↩️ Đã hoàn tác Quà Reset #${eventId} (khôi phục ${res.restoredCount} snapshot).`,
-          mainKeyboard(),
-          'Đã hoàn tác',
-        );
-      }
 
-      const presetMatch = data.match(/^br:([a-z0-9]+)$/);
-      if (presetMatch) {
-        const bucketIds = resolveBonusBucketIds({ preset: presetMatch[1] });
-        const br = await applyBonusReset({ bucketIds, source: 'manual', skipTelegramNotify: true });
-        const namesText = br.affectedAccounts.length ? br.affectedAccounts.join(', ') : 'không có tài khoản nào cần reset';
-        return reply(
-          `🎁 Đã kích hoạt Quà Reset (${formatBucketNames(bucketIds)}) cho: ${namesText}.`,
-          bonusUndoKeyboard(br.event.id),
-          'Đã áp dụng',
-        );
-      }
-
-      if (data === 'al:toggle') {
-        const next = !isAlertsEnabled(db);
-        db.setSetting('alerts_enabled', String(next));
-        return reply(
-          renderAlerts(db, buildState()),
-          alertsKeyboard(next, getResetAlertScope(db)),
-          next ? 'Đã bật thông báo' : 'Đã tắt thông báo',
-        );
-      }
-
-      if (data === 'al:scope') {
-        const nextScope = getResetAlertScope(db) === 'all' ? 'inactive' : 'all';
-        db.setSetting('reset_alert_scope', nextScope);
-        return reply(
-          renderAlerts(db, buildState()),
-          alertsKeyboard(isAlertsEnabled(db), nextScope),
-          nextScope === 'all' ? 'Báo tất cả tài khoản' : 'Chỉ báo tài khoản inactive',
-        );
-      }
-
-      const assignMatch = data.match(/^pa:(\d+):(\d+)$/);
-      if (assignMatch) {
-        const pendingId = Number(assignMatch[1]);
-        const accountId = Number(assignMatch[2]);
-        const res = await resolvePending(pendingId, { action: 'assign', accountId, setActive: true });
-        if (res.notFound) {
-          await answerCallback(cb.id, 'Snapshot hoặc tài khoản không còn tồn tại.');
-          return { handled: true, type: 'callback', data, notFound: true };
+        const presetMatch = data.match(/^br:([a-z0-9]+)$/);
+        if (presetMatch) {
+          const out = await runBonusPreset(presetMatch[1]);
+          return await reply(out.text, out.replyMarkup, 'Đã áp dụng');
         }
-        return reply(
-          `✅ Đã gán snapshot #${pendingId} cho "${res.accountName}" và đặt làm tài khoản đang dùng.`,
-          mainKeyboard(),
-          `Đã gán cho ${res.accountName}`,
-        );
-      }
 
-      const confirmMatch = data.match(/^pc:(\d+)$/);
-      if (confirmMatch) {
-        const pendingId = Number(confirmMatch[1]);
-        const res = await resolvePending(pendingId, { action: 'confirm_active' });
-        if (res.notFound) {
-          await answerCallback(cb.id, 'Snapshot đã được xử lý trước đó.');
-          return { handled: true, type: 'callback', data, notFound: true };
+        if (data === 'al:toggle') {
+          const next = !isAlertsEnabled(db);
+          db.setSetting('alerts_enabled', String(next));
+          return await reply(
+            renderAlerts(db, buildState()),
+            alertsKeyboard(next, getResetAlertScope(db)),
+            next ? 'Đã bật thông báo' : 'Đã tắt thông báo',
+          );
         }
-        return reply(
-          `📌 Đã lưu snapshot #${pendingId} vào tài khoản đang dùng "${res.accountName}".`,
-          mainKeyboard(),
-          'Đã xác nhận',
-        );
-      }
 
-      const discardMatch = data.match(/^pd:(\d+)$/);
-      if (discardMatch) {
-        const pendingId = Number(discardMatch[1]);
-        const res = await resolvePending(pendingId, { action: 'discard' });
-        if (res.notFound) {
-          await answerCallback(cb.id, 'Snapshot đã được xử lý trước đó.');
-          return { handled: true, type: 'callback', data, notFound: true };
+        if (data === 'al:scope') {
+          const nextScope = getResetAlertScope(db) === 'all' ? 'inactive' : 'all';
+          db.setSetting('reset_alert_scope', nextScope);
+          return await reply(
+            renderAlerts(db, buildState()),
+            alertsKeyboard(isAlertsEnabled(db), nextScope),
+            nextScope === 'all' ? 'Báo tất cả tài khoản' : 'Chỉ báo tài khoản inactive',
+          );
         }
-        return reply(`🗑️ Đã bỏ qua snapshot #${pendingId}.`, mainKeyboard(), 'Đã bỏ qua');
-      }
 
-      await answerCallback(cb.id);
-      return { handled: false, reason: 'unknown_callback' };
+        const assignMatch = data.match(/^pa:(\d+):(\d+)$/);
+        if (assignMatch) {
+          const pendingId = Number(assignMatch[1]);
+          const accountId = Number(assignMatch[2]);
+          const res = await resolvePending(pendingId, { action: 'assign', accountId });
+          if (res.notFound) return notFound('Snapshot hoặc tài khoản không còn tồn tại.');
+          const devSuffix = res.deviceName ? ` trên ${res.deviceName}` : '';
+          return await reply(
+            `✅ Đã gán snapshot #${pendingId} cho "${res.accountName}" và đặt làm tài khoản đang dùng${devSuffix}.`,
+            mainKeyboard(),
+            `Đã gán cho ${res.accountName}`,
+          );
+        }
+
+        const confirmMatch = data.match(/^pc:(\d+)$/);
+        if (confirmMatch) {
+          const pendingId = Number(confirmMatch[1]);
+          const res = await resolvePending(pendingId, { action: 'confirm_active' });
+          if (res.notFound) return notFound('Snapshot đã được xử lý trước đó.');
+          const devSuffix = res.deviceName ? ` (${res.deviceName})` : '';
+          return await reply(
+            `📌 Đã lưu snapshot #${pendingId} vào tài khoản đang dùng "${res.accountName}"${devSuffix}.`,
+            mainKeyboard(),
+            'Đã xác nhận',
+          );
+        }
+
+        const discardMatch = data.match(/^pd:(\d+)$/);
+        if (discardMatch) {
+          const pendingId = Number(discardMatch[1]);
+          const res = await resolvePending(pendingId, { action: 'discard' });
+          if (res.notFound) return notFound('Snapshot đã được xử lý trước đó.');
+          return await reply(`🗑️ Đã bỏ qua snapshot #${pendingId}.`, mainKeyboard(), 'Đã bỏ qua');
+        }
+
+        await answerCallback(cb.id);
+        return { handled: false, reason: 'unknown_callback' };
+      } catch (err) {
+        await answerCallback(cb.id, (err?.message || 'Lỗi xử lý').slice(0, 180));
+        return { handled: true, type: 'callback', data, error: err?.message || String(err) };
+      }
     }
 
     const rawText = typeof msg?.text === 'string' ? msg.text.trim() : '';
@@ -623,12 +664,8 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
         return { handled: true, command: cmd };
       }
       try {
-        const bucketIds = resolveBonusBucketIds({ preset: arg });
-        const br = await applyBonusReset({ bucketIds, source: 'manual', skipTelegramNotify: true });
-        const namesText = br.affectedAccounts.length ? br.affectedAccounts.join(', ') : 'không có tài khoản nào cần reset';
-        await sendRaw(`🎁 Đã kích hoạt Quà Reset (${formatBucketNames(bucketIds)}) cho: ${namesText}.`, {
-          reply_markup: bonusUndoKeyboard(br.event.id),
-        });
+        const out = await runBonusPreset(arg);
+        await sendRaw(out.text, { reply_markup: out.replyMarkup });
       } catch {
         await sendRaw('Preset không hợp lệ. Chọn nút bên dưới hoặc dùng: /bonusreset all|gemini|claude|5h|weekly', {
           reply_markup: bonusPresetKeyboard(),
@@ -659,7 +696,6 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
 
   return {
     isConfigured,
-    registerCommands,
     handleUpdate,
 
     async sendTest() {
@@ -677,7 +713,7 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
         const resetTime = snapshot[bucket.resetKey];
         if (frac == null || resetTime == null || frac >= threshold) continue;
 
-        const alertKey = `low:${account.id}:${bucket.id}:${resetTime}`;
+        const alertKey = `low:${account.id}:${bucket.id}:${resetKeySlot(resetTime)}`;
         const linkLine = dashboardUrl ? `\nDashboard: ${dashboardUrl}` : '';
         const text = `⚠️ [Quota thấp] ${account.name} — ${bucket.label}: còn ${pct(frac)} (reset lúc ${formatVnTime(resetTime)}).${linkLine}`;
         results.push(await sendOnce(db, alertKey, text, { reply_markup: mainKeyboard() }));
@@ -685,30 +721,41 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
       return results;
     },
 
-    async notifyAnomaly(db, pendingId, activeAccountName, reasons, accounts = [], bonusBuckets = []) {
+    async notifyAnomaly(
+      db,
+      {
+        pendingId,
+        activeAccountName,
+        reasons,
+        accounts = [],
+        bonusBuckets = [],
+        deviceName = null,
+        canConfirmActive = true,
+      },
+    ) {
       if (!isAlertsEnabled(db)) return { sent: false, skipped: 'disabled' };
       const alertKey = `anomaly:${pendingId}`;
       const linkLine = dashboardUrl ? `\nHoặc mở Dashboard: ${dashboardUrl}` : '';
+      const devPrefix = deviceName ? `[${deviceName}] ` : '';
       const hasBonus = Array.isArray(bonusBuckets) && bonusBuckets.length > 0;
       const header = hasBonus
-        ? `🎁⚠️ [Quà Reset hay Đổi tài khoản?] Tài khoản "${activeAccountName}" nhảy về 100% trước hạn:`
-        : `⚠️ [Nghi đổi tài khoản?] Tài khoản "${activeAccountName}" có biến động bất thường:`;
+        ? `🎁⚠️ ${devPrefix}[Quà Reset hay Đổi tài khoản?] Tài khoản "${activeAccountName}" nhảy về 100% trước hạn:`
+        : `⚠️ ${devPrefix}[Nghi đổi tài khoản?] Tài khoản "${activeAccountName}" có biến động bất thường:`;
       const actionHint = hasBonus
         ? '\n\nNếu Google vừa tặng reset hãy bấm "Quà Reset", hoặc chọn tài khoản vừa đổi bên dưới:'
         : '\n\nChọn tài khoản để gán ngay bên dưới:';
       const text = `${header}\n- ${reasons.join('\n- ')}${actionHint}${linkLine}`;
-      return sendOnce(db, alertKey, text, { reply_markup: pendingKeyboard(pendingId, accounts, bonusBuckets) });
+      return sendOnce(db, alertKey, text, {
+        reply_markup: pendingKeyboard(pendingId, accounts, bonusBuckets, canConfirmActive),
+      });
     },
 
     async notifyBonusReset(db, event, affectedNames = []) {
       if (!isAlertsEnabled(db)) return { sent: false, skipped: 'disabled' };
       const alertKey = `bonus:${event.id}`;
       const sourceLabel =
-        event.source === 'auto'
-          ? 'Tự động phát hiện'
-          : event.source === 'pending'
-            ? 'Xác nhận từ Pending'
-            : 'Kích hoạt thủ công';
+        { auto: 'Tự động phát hiện', pending: 'Xác nhận từ Pending', manual: 'Kích hoạt thủ công' }[event.source] ??
+        event.source;
       const bucketText = formatBucketNames(event.buckets);
       const accText = affectedNames.length ? affectedNames.join(', ') : 'không có tài khoản nào cần cập nhật';
       const linkLine = dashboardUrl ? `\nDashboard: ${dashboardUrl}` : '';
@@ -719,11 +766,12 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
     async checkResetReady(db, nowMs = Date.now()) {
       if (!isAlertsEnabled(db)) return [];
       const scope = getResetAlertScope(db);
+      const devices = db.listDevices();
       const accounts = db.listAccounts();
       const fired = [];
 
       for (const account of accounts) {
-        if (scope === 'inactive' && account.is_active === 1) continue;
+        if (scope === 'inactive' && isAccountActive(devices, account)) continue;
         const latest = db.getLatestSnapshot(account.id);
         if (!latest) continue;
 
@@ -734,7 +782,7 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
           if (frac == null || resetTime == null || frac >= maxFrac) continue;
           if (nowMs < Date.parse(resetTime)) continue;
 
-          const res = await sendResetAlert(db, account, bucket, resetTime, frac);
+          const res = await sendResetAlert(db, account, bucket, resetTime, frac, devices);
           if (res.sent) {
             fired.push({ accountId: account.id, bucketId: bucket.id });
           }
@@ -746,7 +794,8 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
 
     async checkNaturalResetOnIngest(db, account, prevSnapshot, nextSnapshot, nowMs = Date.now()) {
       if (!prevSnapshot || !isAlertsEnabled(db)) return [];
-      if (getResetAlertScope(db) === 'inactive' && account.is_active === 1) return [];
+      const devices = db.listDevices();
+      if (getResetAlertScope(db) === 'inactive' && isAccountActive(devices, account)) return [];
 
       const fired = [];
       for (const bucket of BUCKETS) {
@@ -759,10 +808,11 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
         if (prevFrac == null || prevReset == null || prevFrac >= maxFrac) continue;
         if (nowMs < Date.parse(prevReset) - 2 * 60 * 1000) continue;
 
-        const resetOccurred = (nextFrac != null && nextFrac >= 0.99) || nextReset !== prevReset;
+        const resetShifted = nextReset === null || Math.abs(Date.parse(nextReset) - Date.parse(prevReset)) > 2 * 60 * 1000;
+        const resetOccurred = (nextFrac != null && nextFrac >= 0.99) || resetShifted;
         if (!resetOccurred) continue;
 
-        const res = await sendResetAlert(db, account, bucket, prevReset, prevFrac);
+        const res = await sendResetAlert(db, account, bucket, prevReset, prevFrac, devices);
         if (res.sent) {
           fired.push({ accountId: account.id, bucketId: bucket.id });
         }

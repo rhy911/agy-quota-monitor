@@ -4,7 +4,6 @@ $TaskName = 'AgyQuotaPushAgent'
 $AgentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $EnvFile = Join-Path $AgentDir '.env'
 $AgentScript = Join-Path $AgentDir 'push-agent.mjs'
-$OldVbsHelper = Join-Path $AgentDir 'run-hidden.vbs'
 
 if (-not (Test-Path $EnvFile)) {
     throw "Missing $EnvFile. Copy agent\.env.example to agent\.env and configure SERVER_URL and API_KEY first."
@@ -16,14 +15,9 @@ if (-not $NodeCmd) {
 }
 $NodePath = $NodeCmd.Source
 
-if (Test-Path $OldVbsHelper) {
-    Remove-Item $OldVbsHelper -Force
-}
-
 $Action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless `"$NodePath`" `"$AgentScript`""
 $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $RepeatTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$LogonTrigger.Repetition = $RepeatTrigger.Repetition
 
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `

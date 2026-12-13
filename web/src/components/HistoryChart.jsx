@@ -20,9 +20,9 @@ const SERIES = [
   { key: 'claude_weekly', name: 'Claude/GPT Weekly', color: 'var(--chart-4)', burnId: '3p-weekly' },
 ];
 
-export const HistoryChart = React.memo(function HistoryChart({ account, latestSnapshotKey }) {
+export default React.memo(function HistoryChart({ account, latestSnapshotKey }) {
   const [range, setRange] = useState('24h');
-  const [history, setHistory] = useState({ points: [], burnRates: {} });
+  const [points, setPoints] = useState([]);
   const [loading, setLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [retryCount, setRetryCount] = useState(0);
@@ -35,7 +35,7 @@ export const HistoryChart = React.memo(function HistoryChart({ account, latestSn
     api
       .getHistory(account.id, range)
       .then((data) => {
-        if (!cancelled) setHistory(data);
+        if (!cancelled) setPoints(data.points ?? []);
       })
       .catch((err) => {
         if (!cancelled) setHistoryError(err.message || 'Không tải được lịch sử');
@@ -50,7 +50,7 @@ export const HistoryChart = React.memo(function HistoryChart({ account, latestSn
 
   const chartData = useMemo(
     () =>
-      history.points.map((pt) => ({
+      points.map((pt) => ({
         time: new Date(pt.polled_at).toLocaleTimeString('vi-VN', {
           hour: '2-digit',
           minute: '2-digit',
@@ -61,7 +61,7 @@ export const HistoryChart = React.memo(function HistoryChart({ account, latestSn
         claude_5h: pt.claude_5h == null ? null : Math.round(pt.claude_5h * 100),
         claude_weekly: pt.claude_weekly == null ? null : Math.round(pt.claude_weekly * 100),
       })),
-    [history.points, range],
+    [points, range],
   );
 
   if (!account) return null;
@@ -132,11 +132,13 @@ export const HistoryChart = React.memo(function HistoryChart({ account, latestSn
       )}
 
       <div className="burn-grid">
-        {SERIES.map((s, idx) => {
-          const b = history.burnRates?.[s.burnId] ?? account.burnRates?.[s.burnId];
+        {SERIES.map((s) => {
+          const b = account.burnRates?.[s.burnId];
           return (
             <div key={s.key} className="burn-tile">
-              <strong className={`burn-title burn-title-${idx}`}>{s.name}</strong>
+              <strong className="burn-title" style={{ color: s.color }}>
+                {s.name}
+              </strong>
               {b?.status === 'burning' ? (
                 <div>
                   <div>Tốc độ: {(b.ratePerHour * 100).toFixed(1)}% / giờ</div>
@@ -158,5 +160,3 @@ export const HistoryChart = React.memo(function HistoryChart({ account, latestSn
     </section>
   );
 });
-
-export default HistoryChart;

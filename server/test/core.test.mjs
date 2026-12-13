@@ -4,7 +4,7 @@ import { detectAnomaly, findExplainingAccounts } from '../src/anomaly.mjs';
 import { computeBurnRate } from '../src/burn-rate.mjs';
 import { createServerApp } from '../src/index.mjs';
 import { createTelegramNotifier } from '../src/telegram.mjs';
-import { ValidationError, parseUsagePayload } from '../src/usage-parser.mjs';
+import { ValidationError, parseUsagePayload, resolveBonusBucketIds } from '../src/usage-parser.mjs';
 
 function makeUsageFixture({
   gemini5h = 0.85,
@@ -301,7 +301,7 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
     });
     assert.equal(postResetIngest.status, 200);
     assert.equal(sentCalls.length, 4);
-    assert.match(sentCalls[3].body.text, /\[Đã Reset Quota\] Account 2 \(đang dùng\) — Gemini 5h \(trước đó 85%\)/);
+    assert.match(sentCalls[3].body.text, /\[Đã Reset Quota\] Account 2 \((default|đang dùng)\) — Gemini 5h \(trước đó 85%\)/);
 
     const noDup = await app.telegram.checkResetReady(app.db, fakeNowMs + 60_000);
     assert.equal(noDup.length, 0);
@@ -577,21 +577,24 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
       body: JSON.stringify({ action: 'discard' }),
     });
 
-    // 4. Ambiguous case: Acc 2 ALREADY has Gemini 5h at 1.0 -> should NOT auto-apply; holds in Pending with pb:<id>
+    // 4. Ambiguous full-100% case: Acc 2 ALREADY has 1.0 on all 3 -> cannot distinguish from switching to Acc 2;
+    // holds in Pending with pb:<id>
     app.db.insertSnapshot(
       acc2.id,
       '2026-12-13T01:56:00Z',
       parseFixture({
         gemini5h: 1.0,
         gemini5hReset: '1970-01-01T00:00:00Z',
-        claude5h: 0.5,
-        claude5hReset: '2026-12-13T06:00:00Z',
+        geminiWeekly: 1.0,
+        geminiWeeklyReset: '1970-01-01T00:00:00Z',
+        claude5h: 1.0,
+        claude5hReset: '1970-01-01T00:00:00Z',
       }),
     );
     assert.equal(
       findExplainingAccounts(
         [{ account: acc2, latestSnapshot: app.db.getLatestSnapshot(acc2.id) }],
-        ['gemini-5h'],
+        ['gemini-5h', 'gemini-weekly', '3p-5h'],
         fakeNowMs,
       ).length,
       1,
@@ -605,16 +608,16 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
         makeUsageFixture({
           gemini5h: 1.0,
           gemini5hReset: '1970-01-01T00:00:00Z',
-          geminiWeekly: 0.5,
-          geminiWeeklyReset: '2026-12-18T05:00:00Z',
-          claude5h: 0.6,
-          claude5hReset: '2026-12-13T06:00:00Z',
+          geminiWeekly: 1.0,
+          geminiWeeklyReset: '1970-01-01T00:00:00Z',
+          claude5h: 1.0,
+          claude5hReset: '1970-01-01T00:00:00Z',
         }),
       ),
     });
     assert.equal(ambigRes.status, 202);
     const ambigJson = await ambigRes.json();
-    assert.deepEqual(ambigJson.bonusResetBuckets, ['gemini-5h']);
+    assert.deepEqual(ambigJson.bonusResetBuckets, ['gemini-5h', 'gemini-weekly', '3p-5h']);
 
     // Resolve ambiguous pending via Telegram pb:<pendingId>
     await telegram.handleUpdate(
@@ -630,7 +633,18 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
     assert.equal(app.db.listPending().length, 0);
     assert.equal(app.db.getLatestSnapshot(acc1.id).gemini_5h, 1);
 
-    // 5. Manual HTTP POST /api/bonus-resets (claude preset) + HTTP undo
+    // 5. Consume Claude on both accounts, then test Manual HTTP POST /api/bonus-resets (claude preset) + HTTP undo
+    app.db.insertSnapshot(
+      acc1.id,
+      '2026-12-13T02:10:00Z',
+      parseFixture({ claude5h: 0.6, claude5hReset: '2026-12-13T06:00:00Z' }),
+    );
+    app.db.insertSnapshot(
+      acc2.id,
+      '2026-12-13T02:10:00Z',
+      parseFixture({ claude5h: 0.5, claude5hReset: '2026-12-13T06:00:00Z' }),
+    );
+    fakeNowMs = Date.parse('2026-12-13T02:15:00Z');
     const manualRes = await fetch(`${baseUrl}/api/bonus-resets`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -675,6 +689,461 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
     assert.equal(mixedRes.status, 202);
     const mixedJson = await mixedRes.json();
     assert.deepEqual(mixedJson.bonusResetBuckets, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test('multi-device parallel sync, silent reset_time fingerprint switch, shared account, and partial bonus reset', async () => {
+  let fakeNowMs = Date.parse('2026-12-13T02:00:00Z');
+  const sentCalls = [];
+  const mockFetch = async (url, init) => {
+    const method = url.split('/').pop();
+    const body = JSON.parse(init.body);
+    sentCalls.push({ method, body });
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+
+  const telegram = createTelegramNotifier({
+    botToken: 'test-token',
+    chatId: '555',
+    dashboardUrl: 'http://home:4789',
+    fetchImpl: mockFetch,
+  });
+
+  const app = createServerApp({
+    dbPath: ':memory:',
+    apiKey: 'secret-key',
+    telegram,
+    nowFn: () => fakeNowMs,
+    enableResetTimer: false,
+    enableTelegramPolling: false,
+  });
+
+  const addr = await app.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. First device PC-Home auto-creates Account 1 and binds to it
+    const p1 = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-Home'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.5,
+          gemini5hReset: '2026-12-13T05:00:00Z',
+          geminiWeekly: 0.6,
+          geminiWeeklyReset: '2026-12-18T06:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(p1.status, 200);
+    assert.equal((await p1.json()).deviceName, 'PC-Home');
+
+    // Create Account 2 and second device Laptop (brand new 100% -> goes to device-scoped Pending)
+    const acc2 = app.db.createAccount({ name: 'Account 2', createdAt: '2026-12-13T02:01:00Z' });
+    const l1 = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('Laptop Cá Nhân'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.7,
+          gemini5hReset: '2026-12-13T06:30:00Z',
+          geminiWeekly: 0.8,
+          geminiWeeklyReset: '2026-12-19T06:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(l1.status, 202);
+    const l1Json = await l1.json();
+    assert.equal(l1Json.deviceName, 'Laptop Cá Nhân');
+    assert.equal(sentCalls.length, 1);
+    assert.match(sentCalls[0].body.text, /\[Laptop Cá Nhân\]/);
+
+    // Assign pending to Account 2 -> only Laptop switches to Account 2, PC-Home stays on Account 1
+    const resAssign = await fetch(`${baseUrl}/api/pending/${l1Json.pendingId}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'assign', accountId: acc2.id, setActive: true }),
+    });
+    assert.equal(resAssign.status, 200);
+
+    const stateMid = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal(stateMid.devices.length, 2);
+    const acc1State = stateMid.accounts.find((a) => a.name === 'Account 1');
+    const acc2State = stateMid.accounts.find((a) => a.name === 'Account 2');
+    assert.equal(acc1State.activeDevices[0].name, 'PC-Home');
+    assert.equal(acc2State.activeDevices[0].name, 'Laptop Cá Nhân');
+
+    // 2. Laptop silently switches to Account 1 (detected via shared reset_time fingerprint, 0 Telegram spam!)
+    fakeNowMs += 5 * 60 * 1000;
+    const silentSwitch = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('Laptop Cá Nhân'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.45,
+          gemini5hReset: '2026-12-13T05:00:00Z',
+          geminiWeekly: 0.6,
+          geminiWeeklyReset: '2026-12-18T06:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(silentSwitch.status, 200);
+    const switchJson = await silentSwitch.json();
+    assert.equal(switchJson.status, 'switched');
+    assert.equal(switchJson.accountName, 'Account 1');
+    assert.equal(sentCalls.length, 1);
+
+    // Both devices now share Account 1; switch Laptop back to Account 2 via /api/devices/:id
+    const laptopDev = stateMid.devices.find((d) => d.name === 'Laptop Cá Nhân');
+    const devPatch = await fetch(`${baseUrl}/api/devices/${laptopDev.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeAccountId: acc2.id }),
+    });
+    assert.equal(devPatch.status, 200);
+
+    // 3. Partial Bonus Reset confirmation via shared Weekly reset_time:
+    // Set Account 2's gemini_5h to 100%, then have PC-Home's gemini_5h jump 45% -> 100% while
+    // keeping Account 1's Gemini Weekly reset_time (2026-12-18T06:00:00Z).
+    // Even though Account 2 already has gemini_5h=100%, shared Weekly reset_time proves it's PC-Home's partial bonus reset!
+    app.db.insertSnapshot(
+      acc2.id,
+      '2026-12-13T02:06:00Z',
+      parseFixture({
+        gemini5h: 1.0,
+        gemini5hReset: '1970-01-01T00:00:00Z',
+        geminiWeekly: 0.8,
+        geminiWeeklyReset: '2026-12-19T06:00:00Z',
+      }),
+    );
+
+    fakeNowMs += 5 * 60 * 1000;
+    const partialBonus = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-Home'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 1.0,
+          gemini5hReset: '1970-01-01T00:00:00Z',
+          geminiWeekly: 0.6,
+          geminiWeeklyReset: '2026-12-18T06:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(partialBonus.status, 200);
+    const pbJson = await partialBonus.json();
+    assert.equal(pbJson.status, 'bonus_reset');
+    assert.deepEqual(pbJson.buckets, ['gemini-5h']);
+
+    // 4. Full 100% Bonus Reset propagation followed by Laptop polling 100%/null -> status: saved (no false anomaly)
+    const fullManual = await fetch(`${baseUrl}/api/bonus-resets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: 'all' }),
+    });
+    assert.equal(fullManual.status, 200);
+
+    fakeNowMs += 5 * 60 * 1000;
+    const laptopAfterFull = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('Laptop Cá Nhân'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 1.0,
+          gemini5hReset: '1970-01-01T00:00:00Z',
+          geminiWeekly: 1.0,
+          geminiWeeklyReset: '1970-01-01T00:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(laptopAfterFull.status, 200);
+    assert.equal((await laptopAfterFull.json()).status, 'saved');
+  } finally {
+    await app.close();
+  }
+});
+
+test('review regressions: untouched fingerprint switch, 98% bonus reset, validation, atomic pending/alerts, jitter, and last device delete', async () => {
+  let fakeNowMs = Date.parse('2026-12-13T02:00:00Z');
+  const sentCalls = [];
+  let failSendMessage = false;
+
+  const mockFetch = async (url, init) => {
+    const method = url.split('/').pop();
+    const body = JSON.parse(init.body);
+    sentCalls.push({ method, body });
+    if (method === 'sendMessage' && failSendMessage) {
+      return new Response(JSON.stringify({ ok: false, description: 'simulated error' }), { status: 500 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+
+  const telegram = createTelegramNotifier({
+    botToken: 'test-token',
+    chatId: '888',
+    dashboardUrl: 'http://home:4789',
+    fetchImpl: mockFetch,
+  });
+
+  const app = createServerApp({
+    dbPath: ':memory:',
+    apiKey: 'secret-key',
+    telegram,
+    nowFn: () => fakeNowMs,
+    enableResetTimer: false,
+    enableTelegramPolling: false,
+  });
+
+  const ctx = {
+    db: app.db,
+    buildState: app.buildState,
+    resolvePending: app.resolvePendingSnapshot,
+    applyBonusReset: app.applyBonusReset,
+    undoBonusReset: app.undoBonusReset,
+    nowFn: () => fakeNowMs,
+  };
+
+  const addr = await app.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. 98% -> 100%/null is bonusResetBuckets (nonBonusAnomaly: false), whereas 0.98 -> 0.99 shifted non-null reset is nonBonusAnomaly: true
+    const nearFullPrev = parseFixture({
+      gemini5h: 0.98,
+      gemini5hReset: '2026-12-13T05:00:00Z',
+    });
+    const revertNullNext = parseFixture({
+      gemini5h: 1.0,
+      gemini5hReset: '1970-01-01T00:00:00Z',
+    });
+    const res98Bonus = detectAnomaly(nearFullPrev, revertNullNext, '2026-12-13T02:05:00Z');
+    assert.deepEqual(res98Bonus.bonusResetBuckets, ['gemini-5h']);
+    assert.equal(res98Bonus.nonBonusAnomaly, false);
+
+    const shiftedNonNullNext = parseFixture({
+      gemini5h: 0.99,
+      gemini5hReset: '2026-12-13T06:00:00Z',
+    });
+    const res98Shift = detectAnomaly(nearFullPrev, shiftedNonNullNext, '2026-12-13T02:05:00Z');
+    assert.deepEqual(res98Shift.bonusResetBuckets, []);
+    assert.equal(res98Shift.nonBonusAnomaly, true);
+
+    // 2. resolveBonusBucketIds({ buckets: [] }) throws ValidationError
+    assert.throws(() => resolveBonusBucketIds({ buckets: [] }), ValidationError);
+
+    // 3. Setup Acc 1 (untouched 1.0/null) & Acc 2 (active reset_time 06:00Z), PC-A bound to Acc 1
+    const acc1 = app.db.createAccount({ name: 'Acc 1', isActive: true, createdAt: '2026-12-13T01:00:00Z' });
+    const acc2 = app.db.createAccount({ name: 'Acc 2', isActive: false, createdAt: '2026-12-13T01:05:00Z' });
+    app.db.insertSnapshot(acc1.id, '2026-12-13T01:55:00Z', parseFixture({ gemini5h: 1.0, gemini5hReset: '1970-01-01T00:00:00Z', geminiWeekly: 1.0, geminiWeeklyReset: '1970-01-01T00:00:00Z' }));
+    app.db.insertSnapshot(acc2.id, '2026-12-13T01:55:00Z', parseFixture({ gemini5h: 0.65, gemini5hReset: '2026-12-13T06:00:00Z', geminiWeekly: 0.80, geminiWeeklyReset: '2026-12-18T06:00:00Z' }));
+
+    // PC-A sends untouched Acc 1 once to register & bind PC-A -> Acc 1
+    const regA = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-A\r\nHack'),
+      },
+      body: JSON.stringify(makeUsageFixture({ gemini5h: 1.0, gemini5hReset: '1970-01-01T00:00:00Z', geminiWeekly: 1.0, geminiWeeklyReset: '1970-01-01T00:00:00Z' })),
+    });
+    assert.equal(regA.status, 200);
+    const regAJson = await regA.json();
+    assert.equal(regAJson.deviceName, 'PC-A  Hack');
+
+    // Now PC-A switches to Acc 2 -> MUST silently switch to Acc 2 instead of overwriting untouched Acc 1!
+    fakeNowMs += 5 * 60 * 1000;
+    const switchFromUntouched = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-A\r\nHack'),
+      },
+      body: JSON.stringify(makeUsageFixture({ gemini5h: 0.60, gemini5hReset: '2026-12-13T06:00:00Z', geminiWeekly: 0.80, geminiWeeklyReset: '2026-12-18T06:00:00Z' })),
+    });
+    assert.equal(switchFromUntouched.status, 200);
+    const swJson = await switchFromUntouched.json();
+    assert.equal(swJson.status, 'switched');
+    assert.equal(swJson.accountName, 'Acc 2');
+    assert.equal(app.db.getLatestSnapshot(acc1.id).gemini_5h, 1.0);
+
+    // 4. PATCH /api/devices/:id with {} or boolean activeAccountId returns 400
+    const devA = app.db.listDevices()[0];
+    const badPatch = await fetch(`${baseUrl}/api/devices/${devA.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(badPatch.status, 400);
+
+    const boolPatch = await fetch(`${baseUrl}/api/devices/${devA.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeAccountId: true }),
+    });
+    assert.equal(boolPatch.status, 400);
+
+    // 5. Unassigned new device Pending omits pc:<id> in Telegram keyboard, manual pc:<id> answers cleanly, pa: includes deviceName
+    fakeNowMs += 5 * 60 * 1000;
+    const devBRes = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': 'PC-B',
+      },
+      body: JSON.stringify(makeUsageFixture({ gemini5h: 0.77, gemini5hReset: '2026-12-13T07:30:00Z' })),
+    });
+    assert.equal(devBRes.status, 202);
+    const devBPending = await devBRes.json();
+    const anomalyMsg = sentCalls.find((c) => c.method === 'sendMessage');
+    const allCbData = anomalyMsg.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+    assert.ok(!allCbData.includes(`pc:${devBPending.pendingId}`));
+
+    const beforePc = sentCalls.length;
+    const manualPc = await telegram.handleUpdate(
+      { callback_query: { id: 'cb-bad-pc', data: `pc:${devBPending.pendingId}`, message: { message_id: 1, chat: { id: 888 } } } },
+      ctx,
+    );
+    assert.equal(manualPc.handled, true);
+    assert.equal(sentCalls[beforePc].method, 'answerCallbackQuery');
+    assert.match(sentCalls[beforePc].body.text, /No active account/i);
+
+    // Concurrent resolvePendingSnapshot on same pendingId succeeds only once and inserts 1 snapshot
+    const beforeCount = app.db.getSnapshotsSince(acc1.id, '2026-12-13T00:00:00Z').length;
+    const [r1, r2] = await Promise.all([
+      app.resolvePendingSnapshot(devBPending.pendingId, { action: 'assign', accountId: acc1.id }),
+      app.resolvePendingSnapshot(devBPending.pendingId, { action: 'assign', accountId: acc1.id }),
+    ]);
+    const okCount = [r1, r2].filter((r) => r.ok).length;
+    const notFoundCount = [r1, r2].filter((r) => r.notFound === 'pending').length;
+    assert.equal(okCount, 1);
+    assert.equal(notFoundCount, 1);
+    const okRes = r1.ok ? r1 : r2;
+    assert.equal(okRes.deviceName, 'PC-B');
+    assert.equal(app.db.getSnapshotsSince(acc1.id, '2026-12-13T00:00:00Z').length, beforeCount + 1);
+
+    // Trigger pa: reply format check on another pending
+    const pExtraId = app.db.insertPending(
+      '2026-12-13T02:15:00Z',
+      'test',
+      parseFixture({ gemini5h: 0.71, gemini5hReset: '2026-12-13T07:40:00Z' }),
+      [],
+      devA.id,
+    );
+    const beforePa = sentCalls.length;
+    await telegram.handleUpdate(
+      { callback_query: { id: 'cb-pa-dev', data: `pa:${pExtraId}:${acc2.id}`, message: { message_id: 2, chat: { id: 888 } } } },
+      ctx,
+    );
+    assert.equal(sentCalls[beforePa].method, 'editMessageText');
+    assert.match(sentCalls[beforePa].body.text, /trên PC-A  Hack/);
+
+    // 6. Atomic alert dedup + failed send releases claim for retry
+    const prevJitter = parseFixture({ gemini5h: 0.6, gemini5hReset: '2026-12-13T06:00:00Z' });
+    const nextJitter = parseFixture({ gemini5h: 0.58, gemini5hReset: '2026-12-13T06:00:01Z' });
+    const jitterFired = await telegram.checkNaturalResetOnIngest(
+      app.db,
+      acc2,
+      prevJitter,
+      nextJitter,
+      Date.parse('2026-12-13T05:59:00Z'),
+    );
+    assert.equal(jitterFired.length, 0);
+
+    // Simulate failed send releasing alert claim, then concurrent checkResetReady sending only once
+    const accResetTest = app.db.createAccount({ name: 'Reset Test', createdAt: '2026-12-13T01:10:00Z' });
+    app.db.insertSnapshot(
+      accResetTest.id,
+      '2026-12-13T02:00:00Z',
+      parseFixture({ gemini5h: 0.4, gemini5hReset: '2026-12-13T05:00:00Z' }),
+    );
+    failSendMessage = true;
+    await assert.rejects(() => telegram.checkResetReady(app.db, Date.parse('2026-12-13T05:05:00Z')));
+    failSendMessage = false;
+
+    const sendMsgsBefore = sentCalls.filter((c) => c.method === 'sendMessage').length;
+    const [c1, c2] = await Promise.all([
+      telegram.checkResetReady(app.db, Date.parse('2026-12-13T05:05:00Z')),
+      telegram.checkResetReady(app.db, Date.parse('2026-12-13T05:05:00Z')),
+    ]);
+    const sendMsgsAfter = sentCalls.filter((c) => c.method === 'sendMessage').length;
+    assert.equal(c1.length + c2.length, 1);
+    assert.equal(sendMsgsAfter - sendMsgsBefore, 1);
+
+    // 1-second reset_time jitter deduplicates in both checkLowQuota and checkResetReady
+    const lowJitter1 = await telegram.checkLowQuota(
+      app.db,
+      accResetTest,
+      parseFixture({ gemini5h: 0.1, gemini5hReset: '2026-12-13T05:00:00Z' }),
+      0.15,
+    );
+    const lowJitter2 = await telegram.checkLowQuota(
+      app.db,
+      accResetTest,
+      parseFixture({ gemini5h: 0.09, gemini5hReset: '2026-12-13T05:00:01Z' }),
+      0.15,
+    );
+    assert.equal(lowJitter1.filter((r) => r.sent).length, 1);
+    assert.equal(lowJitter2.filter((r) => r.sent).length, 0);
+
+    app.db.insertSnapshot(
+      accResetTest.id,
+      '2026-12-13T02:01:00Z',
+      parseFixture({ gemini5h: 0.4, gemini5hReset: '2026-12-13T05:00:01Z' }),
+    );
+    const resetJitter = await telegram.checkResetReady(app.db, Date.parse('2026-12-13T05:06:00Z'));
+    assert.equal(resetJitter.length, 0);
+
+    // Device-bound auto bonus reset undo message includes device_name
+    const brAutoDev = await app.applyBonusReset({
+      bucketIds: ['gemini-5h'],
+      source: 'auto',
+      activeAccount: acc2,
+      activePayload: parseFixture({ gemini5h: 1.0, gemini5hReset: '1970-01-01T00:00:00Z' }),
+      polledAt: '2026-12-13T02:20:00Z',
+      skipTelegramNotify: true,
+      deviceId: devA.id,
+    });
+    const beforeBu = sentCalls.length;
+    await telegram.handleUpdate(
+      { callback_query: { id: 'cb-bu-dev', data: `bu:${brAutoDev.event.id}`, message: { message_id: 3, chat: { id: 888 } } } },
+      ctx,
+    );
+    assert.equal(sentCalls[beforeBu].method, 'editMessageText');
+    assert.match(sentCalls[beforeBu].body.text, /trên PC-A  Hack/);
+
+    // 7. Deleting devices preserves last device's active account in accounts.is_active
+    const [d1, d2] = app.db.listDevices();
+    // Ensure PC-B is currently on acc1, PC-A is on acc2
+    app.db.deleteDevice(d1.id);
+    app.db.deleteDevice(d2.id);
+    assert.equal(app.db.listDevices().length, 0);
+    const remainingActive = app.db.getActiveAccount();
+    assert.equal(remainingActive.id, d2.active_account_id);
   } finally {
     await app.close();
   }

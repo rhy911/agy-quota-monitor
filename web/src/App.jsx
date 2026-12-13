@@ -67,6 +67,7 @@ export function App() {
   }, [loadState]);
 
   const accounts = state?.accounts ?? [];
+  const devices = state?.devices ?? [];
   const selectedAccount =
     accounts.find((a) => a.id === selectedId) ?? accounts.find((a) => a.is_active) ?? accounts[0] ?? null;
 
@@ -83,21 +84,28 @@ export function App() {
     [loadState],
   );
 
-  const handleUndoBonus = useCallback(
-    async (eventId) => {
-      setUndoingId(eventId);
-      setError('');
-      try {
-        await api.undoBonusReset(eventId);
-        await loadState();
-      } catch (err) {
-        setError(err.message);
-      } finally {
-        setUndoingId(null);
-      }
-    },
-    [loadState],
-  );
+  async function handleDeviceSwitch(deviceId, nextValue) {
+    try {
+      await api.updateDevice(deviceId, { activeAccountId: nextValue ? Number(nextValue) : null });
+      if (nextValue) setSelectedId(Number(nextValue));
+      await loadState();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleUndoBonus(eventId) {
+    setUndoingId(eventId);
+    setError('');
+    try {
+      await api.undoBonusReset(eventId);
+      await loadState();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUndoingId(null);
+    }
+  }
 
   return (
     <div className="app-shell">
@@ -157,6 +165,32 @@ export function App() {
           </section>
         )}
 
+        {devices.length > 0 && accounts.length > 0 && (
+          <section className="devices-bar" aria-label="Thiết bị đang đồng bộ">
+            {devices.map((dev) => (
+              <div key={dev.id} className="device-chip">
+                <div className="device-info">
+                  <strong>{dev.name}</strong>
+                  <RelativeAgo iso={dev.last_seen_at} />
+                </div>
+                <select
+                  className="select device-select"
+                  aria-label={`Tài khoản đang dùng trên ${dev.name}`}
+                  value={dev.active_account_id ? String(dev.active_account_id) : ''}
+                  onChange={(e) => handleDeviceSwitch(dev.id, e.target.value)}
+                >
+                  {!dev.active_account_id && <option value="">(Chưa gắn tài khoản)</option>}
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </section>
+        )}
+
         {accounts.length === 0 ? (
           <div className="empty-state">
             <p className="empty-title">Chưa có dữ liệu quota nào trong Pool</p>
@@ -174,6 +208,7 @@ export function App() {
                   account={acc}
                   selected={selectedAccount?.id === acc.id}
                   lowThreshold={state?.settings?.lowQuotaThreshold ?? 0.15}
+                  deviceCount={devices.length}
                   onSelect={setSelectedId}
                   onSetActive={handleSetActive}
                 />
@@ -194,6 +229,7 @@ export function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         accounts={accounts}
+        devices={devices}
         settings={state?.settings}
         onChanged={loadState}
       />

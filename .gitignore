@@ -6,4 +6,3 @@ data/
 *.db
 *.db-wal
 *.db-shm
-agent/run-hidden.vbs

@@ -40,12 +40,20 @@ export function openDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_snapshots_account_time ON snapshots(account_id, polled_at);
 
+    CREATE TABLE IF NOT EXISTS devices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      active_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+      last_seen_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS pending_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       polled_at TEXT NOT NULL,
       reason TEXT NOT NULL,
       payload_json TEXT NOT NULL,
-      bonus_buckets_json TEXT
+      bonus_buckets_json TEXT,
+      device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS bonus_reset_events (
@@ -53,6 +61,7 @@ export function openDb(dbPath) {
       triggered_at TEXT NOT NULL,
       source TEXT NOT NULL,
       active_account_id INTEGER,
+      device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
       buckets_json TEXT NOT NULL,
       created_snapshot_ids_json TEXT NOT NULL,
       raw_payload_json TEXT,
@@ -74,9 +83,21 @@ export function openDb(dbPath) {
   if (!pendingCols.some((c) => c.name === 'bonus_buckets_json')) {
     conn.exec('ALTER TABLE pending_snapshots ADD COLUMN bonus_buckets_json TEXT');
   }
+  if (!pendingCols.some((c) => c.name === 'device_id')) {
+    conn.exec('ALTER TABLE pending_snapshots ADD COLUMN device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL');
+  }
+
+  const bonusCols = conn.prepare('PRAGMA table_info(bonus_reset_events)').all();
+  if (!bonusCols.some((c) => c.name === 'device_id')) {
+    conn.exec('ALTER TABLE bonus_reset_events ADD COLUMN device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL');
+  }
 
   const stmts = {
-    listAccounts: conn.prepare('SELECT id, name, note, is_active, created_at FROM accounts ORDER BY is_active DESC, id ASC'),
+    listAccounts: conn.prepare(`
+      SELECT a.id, a.name, a.note, a.is_active, a.created_at
+      FROM accounts a
+      ORDER BY EXISTS(SELECT 1 FROM devices d WHERE d.active_account_id = a.id) DESC, a.is_active DESC, a.id ASC
+    `),
     getAccountById: conn.prepare('SELECT id, name, note, is_active, created_at FROM accounts WHERE id = ?'),
     getActiveAccount: conn.prepare('SELECT id, name, note, is_active, created_at FROM accounts WHERE is_active = 1 LIMIT 1'),
     countAccounts: conn.prepare('SELECT COUNT(*) AS cnt FROM accounts'),
@@ -110,22 +131,49 @@ export function openDb(dbPath) {
     `),
 
     insertPending: conn.prepare(
-      'INSERT INTO pending_snapshots (polled_at, reason, payload_json, bonus_buckets_json) VALUES (?, ?, ?, ?)',
+      'INSERT INTO pending_snapshots (polled_at, reason, payload_json, bonus_buckets_json, device_id) VALUES (?, ?, ?, ?, ?)',
     ),
-    listPending: conn.prepare(
-      'SELECT id, polled_at, reason, payload_json, bonus_buckets_json FROM pending_snapshots ORDER BY id DESC',
-    ),
-    getPendingById: conn.prepare(
-      'SELECT id, polled_at, reason, payload_json, bonus_buckets_json FROM pending_snapshots WHERE id = ?',
-    ),
+    listPending: conn.prepare(`
+      SELECT p.id, p.polled_at, p.reason, p.payload_json, p.bonus_buckets_json, p.device_id,
+             d.name AS device_name, d.active_account_id AS device_active_account_id
+      FROM pending_snapshots p
+      LEFT JOIN devices d ON d.id = p.device_id
+      ORDER BY p.id DESC
+    `),
+    getPendingById: conn.prepare(`
+      SELECT p.id, p.polled_at, p.reason, p.payload_json, p.bonus_buckets_json, p.device_id,
+             d.name AS device_name, d.active_account_id AS device_active_account_id
+      FROM pending_snapshots p
+      LEFT JOIN devices d ON d.id = p.device_id
+      WHERE p.id = ?
+    `),
     deletePending: conn.prepare('DELETE FROM pending_snapshots WHERE id = ?'),
     deleteSnapshotById: conn.prepare('DELETE FROM snapshots WHERE id = ?'),
 
+    listDevices: conn.prepare(`
+      SELECT d.id, d.name, d.active_account_id, d.last_seen_at, a.name AS active_account_name
+      FROM devices d
+      LEFT JOIN accounts a ON a.id = d.active_account_id
+      ORDER BY d.id ASC
+    `),
+    getDeviceById: conn.prepare(`
+      SELECT d.id, d.name, d.active_account_id, d.last_seen_at, a.name AS active_account_name
+      FROM devices d
+      LEFT JOIN accounts a ON a.id = d.active_account_id
+      WHERE d.id = ?
+    `),
+    getDeviceByName: conn.prepare('SELECT id FROM devices WHERE name = ?'),
+    countDevices: conn.prepare('SELECT COUNT(*) AS cnt FROM devices'),
+    insertDevice: conn.prepare('INSERT INTO devices (name, active_account_id, last_seen_at) VALUES (?, ?, ?)'),
+    touchDevice: conn.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?'),
+    setDeviceActiveAccount: conn.prepare('UPDATE devices SET active_account_id = ? WHERE id = ?'),
+    deleteDevice: conn.prepare('DELETE FROM devices WHERE id = ?'),
+
     insertBonusEvent: conn.prepare(`
       INSERT INTO bonus_reset_events (
-        triggered_at, source, active_account_id,
+        triggered_at, source, active_account_id, device_id,
         buckets_json, created_snapshot_ids_json, raw_payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `),
     getBonusEventById: conn.prepare('SELECT * FROM bonus_reset_events WHERE id = ?'),
     listActiveBonusEvents: conn.prepare(`
@@ -136,8 +184,8 @@ export function openDb(dbPath) {
     `),
     markBonusEventUndone: conn.prepare('UPDATE bonus_reset_events SET undone_at = ? WHERE id = ?'),
 
-    hasAlert: conn.prepare('SELECT 1 AS found FROM alerts_sent WHERE alert_key = ? LIMIT 1'),
     markAlert: conn.prepare('INSERT OR IGNORE INTO alerts_sent (alert_key, sent_at) VALUES (?, ?)'),
+    deleteAlert: conn.prepare('DELETE FROM alerts_sent WHERE alert_key = ?'),
 
     getSetting: conn.prepare('SELECT value FROM settings WHERE key = ?'),
     setSetting: conn.prepare(`
@@ -146,19 +194,26 @@ export function openDb(dbPath) {
     `),
   };
 
+  let txDepth = 0;
   function runInTransaction(fn) {
-    conn.exec('BEGIN IMMEDIATE');
+    const outer = txDepth === 0;
+    if (outer) conn.exec('BEGIN IMMEDIATE');
+    txDepth += 1;
     try {
       const result = fn();
-      conn.exec('COMMIT');
+      if (outer) conn.exec('COMMIT');
       return result;
     } catch (err) {
-      try {
-        conn.exec('ROLLBACK');
-      } catch {
-        // ignore rollback failure if connection is already closed or not in tx
+      if (outer) {
+        try {
+          conn.exec('ROLLBACK');
+        } catch {
+          // ignore rollback failure if connection is already closed or not in tx
+        }
       }
       throw err;
+    } finally {
+      txDepth -= 1;
     }
   }
 
@@ -170,6 +225,9 @@ export function openDb(dbPath) {
       reason: row.reason,
       payload: JSON.parse(row.payload_json),
       bonus_buckets: row.bonus_buckets_json ? JSON.parse(row.bonus_buckets_json) : [],
+      device_id: row.device_id ?? null,
+      device_name: row.device_name ?? null,
+      device_active_account_id: row.device_active_account_id ?? null,
     };
   }
 
@@ -260,9 +318,60 @@ export function openDb(dbPath) {
       return stmts.getLastIngestAt.get()?.last_ts ?? null;
     },
 
-    insertPending(polledAt, reason, payload, bonusBuckets = null) {
+    listDevices() {
+      return stmts.listDevices.all();
+    },
+
+    getDeviceById(id) {
+      return stmts.getDeviceById.get(id) ?? null;
+    },
+
+    upsertDevice(name, lastSeenAt = new Date().toISOString()) {
+      return runInTransaction(() => {
+        const existing = stmts.getDeviceByName.get(name);
+        if (existing) {
+          stmts.touchDevice.run(lastSeenAt, existing.id);
+          return this.getDeviceById(existing.id);
+        }
+        const deviceCount = Number(stmts.countDevices.get().cnt);
+        const seedAccountId = deviceCount === 0 ? (this.getActiveAccount()?.id ?? null) : null;
+        const res = stmts.insertDevice.run(name, seedAccountId, lastSeenAt);
+        return this.getDeviceById(Number(res.lastInsertRowid));
+      });
+    },
+
+    setDeviceActiveAccount(deviceId, accountId) {
+      return runInTransaction(() => {
+        const existing = this.getDeviceById(deviceId);
+        if (!existing) return null;
+        stmts.setDeviceActiveAccount.run(accountId, deviceId);
+        if (accountId != null) {
+          stmts.clearActive.run();
+          stmts.setActive.run(accountId);
+        }
+        return this.getDeviceById(deviceId);
+      });
+    },
+
+    deleteDevice(id) {
+      return runInTransaction(() => {
+        const existing = this.getDeviceById(id);
+        if (!existing) return false;
+        stmts.deleteDevice.run(id);
+        const fallbackAccountId =
+          stmts.listDevices.all().find((d) => d.active_account_id != null)?.active_account_id ??
+          existing.active_account_id;
+        if (fallbackAccountId != null) {
+          stmts.clearActive.run();
+          stmts.setActive.run(fallbackAccountId);
+        }
+        return true;
+      });
+    },
+
+    insertPending(polledAt, reason, payload, bonusBuckets = null, deviceId = null) {
       const bonusJson = Array.isArray(bonusBuckets) && bonusBuckets.length > 0 ? JSON.stringify(bonusBuckets) : null;
-      const res = stmts.insertPending.run(polledAt, reason, JSON.stringify(payload), bonusJson);
+      const res = stmts.insertPending.run(polledAt, reason, JSON.stringify(payload), bonusJson, deviceId);
       return Number(res.lastInsertRowid);
     },
 
@@ -281,11 +390,20 @@ export function openDb(dbPath) {
 
     runInTransaction,
 
-    insertBonusResetEvent({ triggeredAt, source, activeAccountId, buckets, createdSnapshotIds, rawPayload = null }) {
+    insertBonusResetEvent({
+      triggeredAt,
+      source,
+      activeAccountId,
+      deviceId = null,
+      buckets,
+      createdSnapshotIds,
+      rawPayload = null,
+    }) {
       const res = stmts.insertBonusEvent.run(
         triggeredAt,
         source,
         activeAccountId,
+        deviceId,
         JSON.stringify(buckets),
         JSON.stringify(createdSnapshotIds),
         rawPayload ? JSON.stringify(rawPayload) : null,
@@ -301,6 +419,7 @@ export function openDb(dbPath) {
         triggered_at: row.triggered_at,
         source: row.source,
         active_account_id: row.active_account_id,
+        device_id: row.device_id ?? null,
         buckets: JSON.parse(row.buckets_json),
         created_snapshot_ids: JSON.parse(row.created_snapshot_ids_json),
         raw_payload: row.raw_payload_json ? JSON.parse(row.raw_payload_json) : null,
@@ -333,13 +452,13 @@ export function openDb(dbPath) {
 
         let pendingId = null;
         if (event.source === 'auto' && event.raw_payload) {
-          const res = stmts.insertPending.run(
+          pendingId = this.insertPending(
             event.triggered_at,
             recreatePendingReason,
-            JSON.stringify(event.raw_payload),
+            event.raw_payload,
             null,
+            event.device_id ?? null,
           );
-          pendingId = Number(res.lastInsertRowid);
         }
 
         return {
@@ -350,12 +469,12 @@ export function openDb(dbPath) {
       });
     },
 
-    hasAlertSent(alertKey) {
-      return Boolean(stmts.hasAlert.get(alertKey));
+    claimAlertSent(alertKey, sentAt = new Date().toISOString()) {
+      return Number(stmts.markAlert.run(alertKey, sentAt).changes) > 0;
     },
 
-    markAlertSent(alertKey, sentAt = new Date().toISOString()) {
-      stmts.markAlert.run(alertKey, sentAt);
+    deleteAlertSent(alertKey) {
+      stmts.deleteAlert.run(alertKey);
     },
 
     getSetting(key, fallback = null) {

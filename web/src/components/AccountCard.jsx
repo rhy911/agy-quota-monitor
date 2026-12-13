@@ -26,6 +26,7 @@ export const AccountCard = React.memo(function AccountCard({
   account,
   selected,
   lowThreshold,
+  deviceCount = 0,
   onSelect,
   onSetActive,
 }) {
@@ -53,10 +54,16 @@ export const AccountCard = React.memo(function AccountCard({
           )}
         </div>
 
-        <div className="card-action-wrap">
-          {account.is_active ? (
+        <div className="card-action-wrap card-badges">
+          {account.activeDevices?.length > 0 ? (
+            account.activeDevices.map((dev) => (
+              <span key={dev.id} className="pill pill-ok">
+                {dev.name}
+              </span>
+            ))
+          ) : account.is_active ? (
             <span className="pill pill-ok">Đang hoạt động</span>
-          ) : (
+          ) : deviceCount <= 1 ? (
             <button
               type="button"
               className="btn btn-sm"
@@ -64,7 +71,7 @@ export const AccountCard = React.memo(function AccountCard({
             >
               Đặt làm đang dùng
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 

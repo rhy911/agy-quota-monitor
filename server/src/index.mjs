@@ -6,9 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-dns.setDefaultResultOrder('ipv4first');
-net.setDefaultAutoSelectFamilyAttemptTimeout?.(1500);
-import { detectAnomaly, findExplainingAccounts } from './anomaly.mjs';
+import { detectAnomaly, findExplainingAccounts, findFingerprintMatch, sharesNonNullResetTime } from './anomaly.mjs';
 import { computeAccountBurnRates } from './burn-rate.mjs';
 import { openDb } from './db.mjs';
 import { createTelegramNotifier } from './telegram.mjs';
@@ -19,6 +17,9 @@ import {
   parseUsagePayload,
   resolveBonusBucketIds,
 } from './usage-parser.mjs';
+
+dns.setDefaultResultOrder('ipv4first');
+net.setDefaultAutoSelectFamilyAttemptTimeout?.(1500);
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_LOW_THRESHOLD = 0.15;
@@ -76,11 +77,28 @@ async function readJsonBody(req) {
   }
 }
 
-function enrichAccount(db, account, nowMs) {
+function parseDeviceName(req) {
+  const raw = typeof req.headers['x-device-name'] === 'string' ? req.headers['x-device-name'] : '';
+  if (!raw.trim()) return 'default';
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // keep raw string if malformed percent-encoding
+  }
+  return decoded.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 64) || 'default';
+}
+
+function enrichAccount(db, account, nowMs, allDevices = db.listDevices()) {
   const latest = db.getLatestSnapshot(account.id);
   const sinceIso = new Date(nowMs - SEVEN_DAYS_MS).toISOString();
   const rows = db.getSnapshotsSince(account.id, sinceIso);
   const burnRates = computeAccountBurnRates(rows, nowMs);
+
+  const activeDevices = allDevices
+    .filter((d) => d.active_account_id === account.id)
+    .map(({ id, name, last_seen_at }) => ({ id, name, last_seen_at }));
+  const isActive = activeDevices.length > 0 || (allDevices.length === 0 && Boolean(account.is_active));
 
   const resetElapsed = {};
   if (latest) {
@@ -88,14 +106,15 @@ function enrichAccount(db, account, nowMs) {
       const resetTime = latest[bucket.resetKey];
       const frac = latest[bucket.fractionKey];
       resetElapsed[bucket.id] = Boolean(
-        !account.is_active && resetTime && frac != null && frac < 0.99 && nowMs >= Date.parse(resetTime),
+        !isActive && resetTime && frac != null && frac < 0.99 && nowMs >= Date.parse(resetTime),
       );
     }
   }
 
   return {
     ...account,
-    is_active: Boolean(account.is_active),
+    is_active: isActive,
+    activeDevices,
     latestSnapshot: latest,
     burnRates,
     resetElapsed,
@@ -134,10 +153,12 @@ export function createServerApp(options = {}) {
 
   function buildState() {
     const nowMs = nowFn();
-    const accounts = db.listAccounts().map((acc) => enrichAccount(db, acc, nowMs));
+    const devices = db.listDevices();
+    const accounts = db.listAccounts().map((acc) => enrichAccount(db, acc, nowMs, devices));
     const since24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
     return {
       accounts,
+      devices,
       pending: db.listPending(),
       recentBonusResets: db.listActiveBonusResets(since24h),
       settings: {
@@ -161,14 +182,35 @@ export function createServerApp(options = {}) {
     }
   }
 
-  async function saveSnapshotAndNotify(account, polledAt, parsed) {
+  function syncSingleDevice(accountId) {
+    const allDevices = db.listDevices();
+    if (allDevices.length === 1) {
+      db.setDeviceActiveAccount(allDevices[0].id, accountId);
+    }
+  }
+
+  async function saveAndRespond(res, device, account, prevSnap, polledAt, parsed, status = 'saved') {
     const snapshotId = db.insertSnapshot(account.id, polledAt, parsed);
+    if (prevSnap) {
+      try {
+        await telegram.checkNaturalResetOnIngest(db, account, prevSnap, parsed, nowFn());
+      } catch (err) {
+        console.error('[telegram] ingest reset check failed:', err.message);
+      }
+    }
     try {
       await telegram.checkLowQuota(db, account, parsed, getLowThreshold());
     } catch (err) {
       console.error('[telegram] low-quota check failed:', err.message);
     }
-    return snapshotId;
+    broadcastState();
+    return sendJson(res, 200, {
+      status,
+      deviceName: device.name,
+      accountId: account.id,
+      accountName: account.name,
+      snapshotId,
+    });
   }
 
   async function applyBonusReset({
@@ -179,12 +221,17 @@ export function createServerApp(options = {}) {
     polledAt = new Date(nowFn()).toISOString(),
     skipTelegramNotify = false,
     deletePendingId = null,
+    deviceId = null,
   }) {
     const validIds = resolveBonusBucketIds({ buckets: bucketIds });
     const targetSet = new Set(validIds);
     const nowMs = nowFn();
 
-    const { event, affectedAccounts, createdSnapshotIds } = db.runInTransaction(() => {
+    const txResult = db.runInTransaction(() => {
+      if (deletePendingId != null && !db.deletePending(deletePendingId)) {
+        return { notFound: true };
+      }
+
       const ids = [];
       const names = [];
 
@@ -225,17 +272,20 @@ export function createServerApp(options = {}) {
         triggeredAt: polledAt,
         source,
         activeAccountId: activeAccount?.id ?? null,
+        deviceId,
         buckets: validIds,
         createdSnapshotIds: ids,
         rawPayload: activePayload,
       });
 
-      if (deletePendingId != null) {
-        db.deletePending(deletePendingId);
-      }
-
       return { event: savedEvent, affectedAccounts: names, createdSnapshotIds: ids };
     });
+
+    if (txResult.notFound) {
+      return { notFound: true };
+    }
+
+    const { event, affectedAccounts, createdSnapshotIds } = txResult;
 
     if (activeAccount && activePayload) {
       try {
@@ -245,7 +295,7 @@ export function createServerApp(options = {}) {
       }
     }
 
-    if (!skipTelegramNotify && typeof telegram.notifyBonusReset === 'function') {
+    if (!skipTelegramNotify) {
       try {
         await telegram.notifyBonusReset(db, event, affectedAccounts);
       } catch (err) {
@@ -274,7 +324,7 @@ export function createServerApp(options = {}) {
 
     const action = body.action;
     if (action === 'discard') {
-      db.deletePending(pendingId);
+      if (!db.deletePending(pendingId)) return { notFound: 'pending' };
       broadcastState();
       return { ok: true, action };
     }
@@ -282,7 +332,9 @@ export function createServerApp(options = {}) {
     if (action === 'bonus_reset') {
       const fallbackBuckets = pending.bonus_buckets?.length ? pending.bonus_buckets : BUCKETS.map((b) => b.id);
       const bucketIds = resolveBonusBucketIds({ buckets: body.buckets ?? fallbackBuckets });
-      const active = db.getActiveAccount();
+      const active = pending.device_id
+        ? (pending.device_active_account_id ? db.getAccountById(pending.device_active_account_id) : null)
+        : db.getActiveAccount();
       const br = await applyBonusReset({
         bucketIds,
         source: 'pending',
@@ -291,7 +343,9 @@ export function createServerApp(options = {}) {
         polledAt: pending.polled_at,
         skipTelegramNotify: Boolean(body.skipTelegramNotify),
         deletePendingId: pendingId,
+        deviceId: pending.device_id ?? null,
       });
+      if (br.notFound) return { notFound: 'pending' };
       return {
         ok: true,
         action,
@@ -301,40 +355,69 @@ export function createServerApp(options = {}) {
       };
     }
 
-    let targetAccount = null;
-    if (action === 'assign') {
-      const accountId = Number(body.accountId);
-      targetAccount = db.getAccountById(accountId);
-      if (!targetAccount) return { notFound: 'account' };
-      if (body.setActive !== false) {
-        targetAccount = db.updateAccount(targetAccount.id, { setActive: true });
-      }
-    } else if (action === 'create') {
-      const name = typeof body.name === 'string' ? body.name.trim() : '';
-      if (!name) throw new ValidationError('New account name is required');
-      const note = typeof body.note === 'string' ? body.note.trim() : '';
-      targetAccount = db.createAccount({
-        name,
-        note,
-        isActive: true,
-        createdAt: new Date(nowFn()).toISOString(),
-      });
-    } else if (action === 'confirm_active') {
-      targetAccount = db.getActiveAccount();
-      if (!targetAccount) throw new ValidationError('No active account exists');
-    } else {
-      throw new ValidationError('Invalid resolve action');
-    }
+    const tx = db.runInTransaction(() => {
+      const row = db.getPendingById(pendingId);
+      if (!row) return { notFound: 'pending' };
 
-    const snapshotId = await saveSnapshotAndNotify(targetAccount, pending.polled_at, pending.payload);
-    db.deletePending(pendingId);
+      let targetAccount = null;
+      if (action === 'assign') {
+        targetAccount = db.getAccountById(Number(body.accountId));
+        if (!targetAccount) return { notFound: 'account' };
+      } else if (action === 'create') {
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        if (!name) throw new ValidationError('New account name is required');
+        const note = typeof body.note === 'string' ? body.note.trim() : '';
+        targetAccount = db.createAccount({
+          name,
+          note,
+          isActive: !row.device_id,
+          createdAt: new Date(nowFn()).toISOString(),
+        });
+      } else if (action === 'confirm_active') {
+        targetAccount = row.device_id
+          ? (row.device_active_account_id ? db.getAccountById(row.device_active_account_id) : null)
+          : db.getActiveAccount();
+        if (!targetAccount) throw new ValidationError('No active account exists for this device');
+      } else {
+        throw new ValidationError('Invalid resolve action');
+      }
+
+      if (action === 'assign' || action === 'create') {
+        if (row.device_id) {
+          db.setDeviceActiveAccount(row.device_id, targetAccount.id);
+        } else {
+          if (action === 'assign') {
+            targetAccount = db.updateAccount(targetAccount.id, { setActive: true });
+          }
+          syncSingleDevice(targetAccount.id);
+        }
+      }
+
+      if (!db.deletePending(pendingId)) return { notFound: 'pending' };
+      const snapshotId = db.insertSnapshot(targetAccount.id, row.polled_at, row.payload);
+      return {
+        targetAccount,
+        snapshotId,
+        payload: row.payload,
+        deviceName: row.device_name ?? null,
+      };
+    });
+
+    if (tx.notFound) return { notFound: tx.notFound };
+
+    try {
+      await telegram.checkLowQuota(db, tx.targetAccount, tx.payload, getLowThreshold());
+    } catch (err) {
+      console.error('[telegram] low-quota check failed:', err.message);
+    }
     broadcastState();
     return {
       ok: true,
       action,
-      accountId: targetAccount.id,
-      accountName: targetAccount.name,
-      snapshotId,
+      accountId: tx.targetAccount.id,
+      accountName: tx.targetAccount.name,
+      deviceName: tx.deviceName,
+      snapshotId: tx.snapshotId,
     };
   }
 
@@ -423,78 +506,92 @@ export function createServerApp(options = {}) {
         const rawBody = await readJsonBody(req);
         const parsed = parseUsagePayload(rawBody);
         const polledAt = new Date(nowFn()).toISOString();
+        const deviceName = parseDeviceName(req);
+        const device = db.upsertDevice(deviceName, polledAt);
 
-        let active = db.getActiveAccount();
-        if (!active) {
-          active = db.createAccount({ name: 'Account 1', isActive: true, createdAt: polledAt });
+        if (db.listAccounts().length === 0) {
+          const created = db.createAccount({ name: 'Account 1', isActive: true, createdAt: polledAt });
+          db.setDeviceActiveAccount(device.id, created.id);
+          return saveAndRespond(res, device, created, null, polledAt, parsed, 'saved');
         }
 
-        const prev = db.getLatestSnapshot(active.id);
-        const anomaly = detectAnomaly(prev, parsed, polledAt);
+        const assignedAccount = device.active_account_id ? db.getAccountById(device.active_account_id) : null;
+        const prev = assignedAccount ? db.getLatestSnapshot(assignedAccount.id) : null;
+        const anomaly = assignedAccount ? detectAnomaly(prev, parsed, polledAt) : null;
 
-        if (anomaly.isAnomaly) {
-          if (anomaly.bonusResetBuckets.length > 0 && !anomaly.nonBonusAnomaly) {
-            const otherAccounts = db
-              .listAccounts()
-              .filter((a) => a.id !== active.id)
-              .map((account) => ({ account, latestSnapshot: db.getLatestSnapshot(account.id) }));
-            const explainers = findExplainingAccounts(otherAccounts, anomaly.bonusResetBuckets, nowFn());
+        // Fast path: assigned account confirmed by shared non-null reset_time and no anomaly
+        if (assignedAccount && !anomaly.isAnomaly && sharesNonNullResetTime(prev, parsed)) {
+          return saveAndRespond(res, device, assignedAccount, prev, polledAt, parsed, 'saved');
+        }
 
-            if (explainers.length === 0) {
-              const br = await applyBonusReset({
-                bucketIds: anomaly.bonusResetBuckets,
-                source: 'auto',
-                activeAccount: active,
-                activePayload: parsed,
-                polledAt,
-              });
-              return sendJson(res, 200, {
-                status: 'bonus_reset',
-                eventId: br.event.id,
-                buckets: anomaly.bonusResetBuckets,
-                affectedAccounts: br.affectedAccounts,
-              });
-            }
+        const otherAccounts = db
+          .listAccounts()
+          .filter((a) => a.id !== assignedAccount?.id)
+          .map((account) => ({ account, latestSnapshot: db.getLatestSnapshot(account.id) }));
+
+        // 1. Silent reset_time fingerprint match across other accounts (even when assignedAccount is untouched/post-bonus-reset)
+        const matched = findFingerprintMatch(otherAccounts, parsed, polledAt);
+        if (matched) {
+          db.setDeviceActiveAccount(device.id, matched.id);
+          return saveAndRespond(res, device, matched, db.getLatestSnapshot(matched.id), polledAt, parsed, 'switched');
+        }
+
+        // 2. No fingerprint match elsewhere & assigned account accepts snapshot normally
+        if (assignedAccount && !anomaly.isAnomaly) {
+          return saveAndRespond(res, device, assignedAccount, prev, polledAt, parsed, 'saved');
+        }
+
+        // 3. Smart Bonus Reset (including partial reset confirmed by shared reset_time on other buckets)
+        if (assignedAccount && anomaly?.bonusResetBuckets.length > 0 && !anomaly.nonBonusAnomaly) {
+          const sameAccountConfirmed = sharesNonNullResetTime(prev, parsed);
+          const explainers = sameAccountConfirmed
+            ? []
+            : findExplainingAccounts(otherAccounts, anomaly.bonusResetBuckets, nowFn());
+
+          if (explainers.length === 0) {
+            const br = await applyBonusReset({
+              bucketIds: anomaly.bonusResetBuckets,
+              source: 'auto',
+              activeAccount: assignedAccount,
+              activePayload: parsed,
+              polledAt,
+              deviceId: device.id,
+            });
+            return sendJson(res, 200, {
+              status: 'bonus_reset',
+              deviceName: device.name,
+              eventId: br.event.id,
+              buckets: anomaly.bonusResetBuckets,
+              affectedAccounts: br.affectedAccounts,
+            });
           }
+        }
 
-          const bonusBuckets = anomaly.nonBonusAnomaly ? [] : anomaly.bonusResetBuckets;
-          const reason = anomaly.reasons.join('; ');
-          const pendingId = db.insertPending(polledAt, reason, parsed, bonusBuckets);
-          try {
-            await telegram.notifyAnomaly(
-              db,
-              pendingId,
-              active.name,
-              anomaly.reasons,
-              db.listAccounts(),
-              bonusBuckets,
-            );
-          } catch (err) {
-            console.error('[telegram] anomaly notify failed:', err.message);
-          }
-          broadcastState();
-          return sendJson(res, 202, {
-            status: 'pending',
+        // 4. Device-scoped Pending
+        const bonusBuckets = !assignedAccount || anomaly?.nonBonusAnomaly ? [] : (anomaly?.bonusResetBuckets ?? []);
+        const reasons = assignedAccount ? anomaly.reasons : [`Thiết bị mới "${device.name}" chưa gắn tài khoản`];
+        const reasonText = reasons.join('; ');
+        const pendingId = db.insertPending(polledAt, reasonText, parsed, bonusBuckets, device.id);
+        try {
+          await telegram.notifyAnomaly(db, {
             pendingId,
-            reasons: anomaly.reasons,
-            bonusResetBuckets: bonusBuckets,
+            activeAccountName: assignedAccount?.name ?? '(chưa gắn)',
+            reasons,
+            accounts: db.listAccounts(),
+            bonusBuckets,
+            deviceName: device.name,
+            canConfirmActive: Boolean(assignedAccount),
           });
+        } catch (err) {
+          console.error('[telegram] anomaly notify failed:', err.message);
         }
-
-        if (prev && typeof telegram.checkNaturalResetOnIngest === 'function') {
-          try {
-            await telegram.checkNaturalResetOnIngest(db, active, prev, parsed, nowFn());
-          } catch (err) {
-            console.error('[telegram] ingest reset check failed:', err.message);
-          }
-        }
-        const snapshotId = await saveSnapshotAndNotify(active, polledAt, parsed);
         broadcastState();
-        return sendJson(res, 200, {
-          status: 'saved',
-          accountId: active.id,
-          accountName: active.name,
-          snapshotId,
+        return sendJson(res, 202, {
+          status: 'pending',
+          deviceName: device.name,
+          pendingId,
+          reasons,
+          bonusResetBuckets: bonusBuckets,
         });
       }
 
@@ -546,12 +643,49 @@ export function createServerApp(options = {}) {
             setActive: body.setActive === true,
           });
           if (!updated) return sendJson(res, 404, { error: 'Account not found' });
+          if (body.setActive === true) {
+            syncSingleDevice(accountId);
+          }
           broadcastState();
           return sendJson(res, 200, { account: enrichAccount(db, updated, nowFn()) });
         }
         if (method === 'DELETE') {
           const deleted = db.deleteAccount(accountId);
           if (!deleted) return sendJson(res, 404, { error: 'Account not found' });
+          broadcastState();
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      const deviceMatch = pathname.match(/^\/api\/devices\/(\d+)$/);
+      if (deviceMatch) {
+        const deviceId = Number(deviceMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          if (body.activeAccountId === undefined) {
+            throw new ValidationError('activeAccountId is required');
+          }
+          let nextAccountId = null;
+          if (body.activeAccountId !== null) {
+            if (typeof body.activeAccountId === 'boolean') {
+              throw new ValidationError('activeAccountId must be an integer or null');
+            }
+            nextAccountId = Number(body.activeAccountId);
+            if (!Number.isInteger(nextAccountId) || nextAccountId <= 0) {
+              throw new ValidationError('activeAccountId must be a positive integer or null');
+            }
+            if (!db.getAccountById(nextAccountId)) {
+              return sendJson(res, 404, { error: 'Account not found' });
+            }
+          }
+          const updated = db.setDeviceActiveAccount(deviceId, nextAccountId);
+          if (!updated) return sendJson(res, 404, { error: 'Device not found' });
+          broadcastState();
+          return sendJson(res, 200, { device: updated });
+        }
+        if (method === 'DELETE') {
+          const deleted = db.deleteDevice(deviceId);
+          if (!deleted) return sendJson(res, 404, { error: 'Device not found' });
           broadcastState();
           return sendJson(res, 200, { ok: true });
         }
@@ -653,7 +787,7 @@ export function createServerApp(options = {}) {
   }
 
   let telegramPoller = null;
-  if (options.enableTelegramPolling !== false && telegram.isConfigured() && typeof telegram.startPolling === 'function') {
+  if (options.enableTelegramPolling !== false && telegram.isConfigured()) {
     telegramPoller = telegram.startPolling({
       db,
       buildState,
@@ -665,7 +799,6 @@ export function createServerApp(options = {}) {
   }
 
   return {
-    server,
     db,
     telegram,
     buildState,

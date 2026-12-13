@@ -34,6 +34,9 @@ function PendingItem({ item, accounts, onResolved }) {
 
   const p = item.payload;
   const hasBonusBuckets = Array.isArray(item.bonus_buckets) && item.bonus_buckets.length > 0;
+  const canConfirmActive = Boolean(
+    item.device_id ? item.device_active_account_id : accounts.some((a) => a.is_active),
+  );
 
   return (
     <div className="pending-item">
@@ -41,6 +44,7 @@ function PendingItem({ item, accounts, onResolved }) {
         <strong>Lý do:</strong> {item.reason}
       </div>
       <div className="pending-time">
+        {item.device_name ? `Thiết bị: ${item.device_name} · ` : ''}
         Nhận lúc: {new Date(item.polled_at).toLocaleString('vi-VN')}
       </div>
 
@@ -90,7 +94,7 @@ function PendingItem({ item, accounts, onResolved }) {
               type="button"
               className={`btn btn-sm ${hasBonusBuckets ? '' : 'btn-primary'}`}
               disabled={busy || !selectedAccountId}
-              onClick={() => resolve({ action: 'assign', accountId: Number(selectedAccountId), setActive: true })}
+              onClick={() => resolve({ action: 'assign', accountId: Number(selectedAccountId) })}
             >
               Gán &amp; dùng ngay
             </button>
@@ -117,14 +121,16 @@ function PendingItem({ item, accounts, onResolved }) {
         </div>
 
         <div className="pending-actions-secondary">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={busy}
-            onClick={() => resolve({ action: 'confirm_active' })}
-          >
-            Giữ tài khoản đang dùng
-          </button>
+          {canConfirmActive && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() => resolve({ action: 'confirm_active' })}
+            >
+              Giữ tài khoản đang dùng
+            </button>
+          )}
 
           <button
             type="button"

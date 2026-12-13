@@ -33,9 +33,9 @@ Self-hosted multi-account quota monitor for **Google Antigravity (`agy`)**:
    ```powershell
    Copy-Item .\agent\.env.example .\agent\.env
    ```
-2. Set `SERVER_URL` (e.g. `https://quota.your-tailnet.ts.net` or `http://192.168.x.x:4789`) and `API_KEY` (must match `INGEST_API_KEY`).
+2. Set `SERVER_URL` (e.g. `https://quota.your-tailnet.ts.net` or `http://192.168.x.x:4789`), `API_KEY` (must match `INGEST_API_KEY`), and optionally `DEVICE_NAME` (defaults to the PC hostname — useful when running the agent on 2+ machines in parallel).
 3. Test manual sync by double-clicking `agent\push-now.bat` (or running `node .\agent\push-agent.mjs`).
-4. Enable background 5-minute sync on logon:
+4. Enable background 5-minute sync on logon (run in an elevated Administrator PowerShell):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\agent\install-agent.ps1
    ```
@@ -43,6 +43,8 @@ Self-hosted multi-account quota monitor for **Google Antigravity (`agy`)**:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\agent\uninstall-agent.ps1
    ```
+
+> **Multi-device behavior:** Each device tracks its own active account in the **Devices** bar, detects silent account switches automatically when another known account shares an active `reset_time` fingerprint, and holds ambiguous/new-device snapshots in device-scoped **Pending**.
 
 ---
 

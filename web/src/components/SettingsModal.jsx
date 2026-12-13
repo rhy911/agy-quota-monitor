@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 
-export function SettingsModal({ open, onClose, accounts, settings, onChanged }) {
+export function SettingsModal({ open, onClose, accounts, devices = [], settings, onChanged }) {
   const dialogRef = useRef(null);
   const [thresholdPct, setThresholdPct] = useState(() =>
     Math.round((settings?.lowQuotaThreshold ?? 0.15) * 100),
@@ -78,6 +78,11 @@ export function SettingsModal({ open, onClose, accounts, settings, onChanged }) 
   function removeAccount(acc) {
     if (!window.confirm(`Xóa tài khoản "${acc.name}" và toàn bộ lịch sử?`)) return;
     runAction(() => api.deleteAccount(acc.id), `Đã xóa ${acc.name}.`);
+  }
+
+  function removeDevice(dev) {
+    if (!window.confirm(`Gỡ thiết bị "${dev.name}" khỏi danh sách?`)) return;
+    runAction(() => api.deleteDevice(dev.id), `Đã gỡ thiết bị ${dev.name}.`);
   }
 
   function testTelegram() {
@@ -247,6 +252,28 @@ export function SettingsModal({ open, onClose, accounts, settings, onChanged }) 
             );
           })}
         </div>
+
+        {devices.length > 0 && (
+          <>
+            <hr className="modal-divider" />
+            <div className="field-row">
+              <span>Thiết bị đã kết nối ({devices.length})</span>
+              {devices.map((dev) => (
+                <div key={dev.id} className="account-manage-row">
+                  <div className="account-field-name">
+                    <strong>{dev.name}</strong>
+                    <div className="hint-text">
+                      {dev.active_account_name ? `Đang dùng: ${dev.active_account_name}` : 'Chưa gắn tài khoản'}
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-danger btn-sm" onClick={() => removeDevice(dev)}>
+                    Gỡ
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     </dialog>
   );

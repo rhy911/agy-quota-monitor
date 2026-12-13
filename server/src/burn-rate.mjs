@@ -73,9 +73,5 @@ export function computeBurnRate(rows, fractionKey, resetKey, nowMs = Date.now())
 }
 
 export function computeAccountBurnRates(rows, nowMs = Date.now()) {
-  const result = {};
-  for (const bucket of BUCKETS) {
-    result[bucket.id] = computeBurnRate(rows, bucket.fractionKey, bucket.resetKey, nowMs);
-  }
-  return result;
+  return Object.fromEntries(BUCKETS.map((b) => [b.id, computeBurnRate(rows, b.fractionKey, b.resetKey, nowMs)]));
 }
