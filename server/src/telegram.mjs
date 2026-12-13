@@ -297,6 +297,13 @@ function renderHelp() {
   ].join('\n');
 }
 
+function formatErr(err) {
+  const cause = err?.cause;
+  if (!cause) return err?.message || String(err);
+  const detail = cause.code || cause.errors?.[0]?.code || cause.message || String(cause);
+  return `${err.message} (${detail})`;
+}
+
 /**
  * Zero-dependency Telegram Bot API client with deduplicated alerts,
  * interactive slash commands, and inline quick-action buttons via Long Polling.
@@ -311,16 +318,25 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
       throw new Error('TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not configured');
     }
 
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
     const url = `https://api.telegram.org/bot${botToken}/${method}`;
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: combinedSignal,
-    });
+    const maxAttempts = method === 'getUpdates' ? 1 : 2;
+    let res;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: combinedSignal,
+        });
+        break;
+      } catch (err) {
+        if (attempt >= maxAttempts || signal?.aborted) throw err;
+        await delay(500, null, { signal }).catch(() => {});
+      }
+    }
 
     const bodyText = await res.text().catch(() => '');
     let data = null;
@@ -764,7 +780,7 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
         try {
           await registerCommands();
         } catch (err) {
-          console.error('[telegram] setMyCommands failed:', err.message);
+          console.error('[telegram] setMyCommands failed:', formatErr(err));
         }
 
         while (!controller.signal.aborted) {
@@ -773,10 +789,10 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
               'getUpdates',
               {
                 offset,
-                timeout: 25,
+                timeout: 15,
                 allowed_updates: ['message', 'callback_query'],
               },
-              35_000,
+              25_000,
               controller.signal,
             );
 
@@ -788,14 +804,14 @@ export function createTelegramNotifier({ botToken = '', chatId = '', dashboardUr
                 try {
                   await handleUpdate(upd, ctx);
                 } catch (err) {
-                  console.error('[telegram] handleUpdate error:', err.message);
+                  console.error('[telegram] handleUpdate error:', formatErr(err));
                 }
               }
             }
           } catch (err) {
             if (controller.signal.aborted) break;
-            console.error('[telegram] polling error:', err.message);
-            await delay(5_000, null, { signal: controller.signal }).catch(() => {});
+            console.error('[telegram] polling error:', formatErr(err));
+            await delay(2_000, null, { signal: controller.signal }).catch(() => {});
           }
         }
       })();

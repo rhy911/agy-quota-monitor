@@ -12,6 +12,7 @@ services:
       HOST: 0.0.0.0
       DATA_DIR: /data
       WEB_DIST_DIR: /app/web/dist
+      NODE_OPTIONS: --dns-result-order=ipv4first
     volumes:
       - quota-data:/data
 

@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+dns.setDefaultResultOrder('ipv4first');
+net.setDefaultAutoSelectFamilyAttemptTimeout?.(1500);
 import { detectAnomaly, findExplainingAccounts } from './anomaly.mjs';
 import { computeAccountBurnRates } from './burn-rate.mjs';
 import { openDb } from './db.mjs';
