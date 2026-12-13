@@ -1,0 +1,19 @@
+services:
+  agy-quota-monitor:
+    build: .
+    container_name: agy-quota-monitor
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-4789}:4789"
+    env_file:
+      - .env
+    environment:
+      PORT: 4789
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      WEB_DIST_DIR: /app/web/dist
+    volumes:
+      - quota-data:/data
+
+volumes:
+  quota-data:

@@ -1,0 +1,10 @@
+**/node_modules
+web/dist
+data
+.git
+.env
+agent/.env
+*.db
+*.db-wal
+*.db-shm
+agent/run-hidden.vbs
