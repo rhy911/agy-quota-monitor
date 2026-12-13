@@ -27,9 +27,9 @@ try {
   const [cmd, args] = isWinBatch
     ? [
         process.env.ComSpec || 'cmd.exe',
-        ['/d', '/s', '/c', `""${agyBin}" -p /usage --output-format json --print-timeout 15s"`],
+        ['/d', '/s', '/c', `""${agyBin}" usage --json"`],
       ]
-    : [agyBin, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '15s']];
+    : [agyBin, ['usage', '--json']];
   rawUsage = execFileSync(cmd, args, {
     encoding: 'utf8',
     timeout: 20_000,

@@ -28,25 +28,88 @@ Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 
 $TempCs = Join-Path $env:TEMP ("agy-run-hidden-" + [guid]::NewGuid().ToString('N') + '.cs')
 $CsSource = @'
-using System.Diagnostics;
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
 public static class Program {
+    const uint GENERIC_ALL = 0x10000000u;
+    const uint CREATE_NO_WINDOW = 0x08000000u;
+    const int STARTF_USESHOWWINDOW = 0x00000001;
+    const uint INFINITE = 0xFFFFFFFFu;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateDesktopW(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(
+        string app, StringBuilder cmdLine, IntPtr pa, IntPtr ta, bool inherit,
+        uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    static string Quote(string s) {
+        return "\"" + s.Replace("\"", "\\\"") + "\"";
+    }
+
     public static int Main(string[] args) {
         if (args.Length < 2) return 2;
-        var psi = new ProcessStartInfo {
-            FileName = args[0],
-            Arguments = "\"" + args[1].Replace("\"", "\\\"") + "\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        using (var p = Process.Start(psi)) {
-            p.OutputDataReceived += delegate { };
-            p.ErrorDataReceived += delegate { };
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            p.WaitForExit();
-            return p.ExitCode;
+        const string deskName = "AgyQuotaHidden";
+        IntPtr hDesk = CreateDesktopW(deskName, IntPtr.Zero, IntPtr.Zero, 0, GENERIC_ALL, IntPtr.Zero);
+        try {
+            var si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = 0;
+            if (hDesk != IntPtr.Zero) {
+                si.lpDesktop = "WinSta0\\" + deskName;
+            }
+            var cmdLine = new StringBuilder(Quote(args[0]) + " " + Quote(args[1]));
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(args[0], cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                CREATE_NO_WINDOW, IntPtr.Zero, null, ref si, out pi)) {
+                return Marshal.GetLastWin32Error();
+            }
+            try {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                uint code = 0;
+                GetExitCodeProcess(pi.hProcess, out code);
+                return (int)code;
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } finally {
+            if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
         }
     }
 }
