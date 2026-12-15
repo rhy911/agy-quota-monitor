@@ -111,8 +111,9 @@ export function parseUsagePayload(raw) {
       throw new ValidationError(`Invalid remaining_fraction for bucket ${def.id}`);
     }
 
+    const normalizedReset = normalizeResetTime(rawBucket.reset_time);
     result[def.fractionKey] = frac;
-    result[def.resetKey] = normalizeResetTime(rawBucket.reset_time);
+    result[def.resetKey] = frac >= 1 ? null : normalizedReset;
     matchedCount += 1;
   }
 

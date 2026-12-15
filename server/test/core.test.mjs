@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detectAnomaly, findExplainingAccounts } from '../src/anomaly.mjs';
+import { detectAnomaly, findFingerprintMatch, hasSameGeminiWeeklyReset } from '../src/anomaly.mjs';
 import { computeBurnRate } from '../src/burn-rate.mjs';
 import { createServerApp } from '../src/index.mjs';
 import { createTelegramNotifier } from '../src/telegram.mjs';
@@ -43,7 +43,7 @@ function makeUsageFixture({
   };
 }
 
-test('usage-parser normalizes epoch reset_time to null and rejects bad payloads', () => {
+test('usage-parser normalizes epoch and untouched 100% reset_time to null and rejects bad payloads', () => {
   const parsed = parseUsagePayload(makeUsageFixture());
   assert.equal(parsed.gemini_5h, 0.85);
   assert.equal(parsed.gemini_5h_reset, '2026-12-13T05:00:00.000Z');
@@ -51,9 +51,25 @@ test('usage-parser normalizes epoch reset_time to null and rejects bad payloads'
   assert.equal(parsed.claude_5h_reset, null);
   assert.equal(parsed.claude_weekly_reset, null);
 
+  // Rolling future reset_time when remaining_fraction === 1 normalizes to null
+  const untouchedRolling = parseUsagePayload(
+    makeUsageFixture({
+      gemini5h: 1,
+      gemini5hReset: '2026-12-15T20:39:03Z',
+      geminiWeekly: 1,
+      geminiWeeklyReset: '2026-12-22T15:39:03Z',
+    }),
+  );
+  assert.equal(untouchedRolling.gemini_5h_reset, null);
+  assert.equal(untouchedRolling.gemini_weekly_reset, null);
+
   assert.throws(() => parseUsagePayload({ command: { name: 'other' } }), ValidationError);
   assert.throws(
     () => parseUsagePayload(makeUsageFixture({ gemini5h: 1.5 })),
+    ValidationError,
+  );
+  assert.throws(
+    () => parseUsagePayload(makeUsageFixture({ gemini5h: 1, gemini5hReset: 'not-a-date' })),
     ValidationError,
   );
 });
@@ -62,54 +78,71 @@ function parseFixture(overrides) {
   return parseUsagePayload(makeUsageFixture(overrides));
 }
 
-test('anomaly detector handles normal consumption, untouched start, post-reset, and mid-cycle jumps', () => {
+test('anomaly detector compares only active Gemini Weekly reset_time and ignores 5h, Claude, and jitter', () => {
   const prev = parseFixture({
     gemini5h: 0.6,
     gemini5hReset: '2026-12-13T05:00:00Z',
+    geminiWeekly: 0.8768,
+    geminiWeeklyReset: '2026-12-18T06:46:59Z',
+    claude5h: 0.7,
+    claude5hReset: '2026-12-13T05:30:00Z',
+    claudeWeekly: 0.8,
+    claudeWeeklyReset: '2026-12-18T08:00:00Z',
+  });
+
+  // Normal drop, 5h/Claude shifts, and upward Gemini Weekly jitter (+2.5%) with same weekly reset -> no anomaly
+  const noisySameAccount = parseFixture({
+    gemini5h: 1,
+    gemini5hReset: '2026-12-13T07:00:00Z',
+    geminiWeekly: 0.9018,
+    geminiWeeklyReset: '2026-12-18T06:46:59Z',
     claude5h: 1,
-    claude5hReset: '1970-01-01T00:00:00Z',
+    claude5hReset: '2026-12-13T07:30:00Z',
+    claudeWeekly: 0.95,
+    claudeWeeklyReset: '2026-12-19T12:00:00Z',
   });
+  assert.equal(detectAnomaly(prev, noisySameAccount, '2026-12-13T02:00:00Z').isAnomaly, false);
 
-  // Normal drop + untouched Claude starting its first cycle
-  const normalNext = parseFixture({
-    gemini5h: 0.52,
-    gemini5hReset: '2026-12-13T05:00:00Z',
-    claude5h: 0.94,
-    claude5hReset: '2026-12-13T05:10:00Z',
+  // Legitimate new cycle after Gemini Weekly reset_time has passed -> no anomaly
+  const postWeeklyReset = parseFixture({
+    geminiWeekly: 1,
+    geminiWeeklyReset: '1970-01-01T00:00:00Z',
   });
-  assert.equal(detectAnomaly(prev, normalNext, '2026-12-13T02:00:00Z').isAnomaly, false);
+  assert.equal(detectAnomaly(prev, postWeeklyReset, '2026-12-18T06:47:00Z').isAnomaly, false);
 
-  // Legitimate jump to 100% after reset_time has passed
-  const postResetNext = parseFixture({
-    gemini5h: 1,
-    gemini5hReset: '1970-01-01T00:00:00Z',
-  });
-  assert.equal(detectAnomaly(prev, postResetNext, '2026-12-13T05:01:00Z').isAnomaly, false);
+  // Legacy untouched 100% snapshot with rolling reset_time -> never triggers anomaly or fingerprint match
+  const legacyUntouchedA = {
+    gemini_5h: 1,
+    gemini_5h_reset: '2026-12-13T07:00:00.000Z',
+    gemini_weekly: 1,
+    gemini_weekly_reset: '2026-12-20T02:00:00.000Z',
+  };
+  const legacyUntouchedB = {
+    gemini_5h: 1,
+    gemini_5h_reset: '2026-12-13T07:05:00.000Z',
+    gemini_weekly: 1,
+    gemini_weekly_reset: '2026-12-20T02:01:00.000Z',
+  };
+  assert.equal(detectAnomaly(legacyUntouchedA, legacyUntouchedB, '2026-12-13T02:05:00Z').isAnomaly, false);
+  assert.equal(hasSameGeminiWeeklyReset(legacyUntouchedA, legacyUntouchedB, '2026-12-13T02:05:00Z'), false);
 
-  // Mid-cycle upward jump before reset -> anomaly
-  const midCycleJump = parseFixture({
-    gemini5h: 0.78,
-    gemini5hReset: '2026-12-13T05:00:00Z',
+  // Mid-week Gemini Weekly reset_time shift > 2m -> anomaly
+  const shiftedWeekly = parseFixture({
+    geminiWeekly: 0.7,
+    geminiWeeklyReset: '2026-12-19T06:46:59Z',
   });
-  const resJump = detectAnomaly(prev, midCycleJump, '2026-12-13T02:30:00Z');
-  assert.equal(resJump.isAnomaly, true);
-  assert.match(resJump.reasons[0], /Gemini 5h jumped 60% → 78%/);
-
-  // Mid-cycle reset_time shift > 2m -> anomaly
-  const shiftedReset = parseFixture({
-    gemini5h: 0.55,
-    gemini5hReset: '2026-12-13T05:25:00Z',
-  });
-  const resShift = detectAnomaly(prev, shiftedReset, '2026-12-13T02:30:00Z');
+  const resShift = detectAnomaly(prev, shiftedWeekly, '2026-12-13T02:30:00Z');
   assert.equal(resShift.isAnomaly, true);
-  assert.match(resShift.reasons[0], /reset_time shifted/);
+  assert.match(resShift.reasons[0], /Gemini Weekly reset_time shifted/);
 
-  // Mid-cycle revert to null (100% untouched) when previously < 99% -> anomaly
+  // Mid-week revert to untouched 100% -> anomaly
   const revertUntouched = parseFixture({
-    gemini5h: 1,
-    gemini5hReset: '1970-01-01T00:00:00Z',
+    geminiWeekly: 1,
+    geminiWeeklyReset: '1970-01-01T00:00:00Z',
   });
-  assert.equal(detectAnomaly(prev, revertUntouched, '2026-12-13T02:30:00Z').isAnomaly, true);
+  const resRevert = detectAnomaly(prev, revertUntouched, '2026-12-13T02:30:00Z');
+  assert.equal(resRevert.isAnomaly, true);
+  assert.match(resRevert.reasons[0], /Gemini Weekly reverted to untouched 100%/);
 });
 
 test('burn-rate ignores prior cycles, detects idle vs burning, and projects exhaustion', () => {
@@ -211,12 +244,20 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
     assert.equal(low2.status, 200);
     assert.equal(sentCalls.length, 1);
 
-    // 4. Mid-cycle jump triggers Anomaly Guard -> 202 pending + Telegram alert with inline buttons
+    // 4. Mid-week Gemini Weekly shift triggers Anomaly Guard -> 202 pending + 1 Telegram alert;
+    //    repeated poll updates same pendingId in place without re-alerting
     fakeNowMs += 5 * 60 * 1000;
     const anomalyRes = await fetch(`${baseUrl}/api/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-key' },
-      body: JSON.stringify(makeUsageFixture({ gemini5h: 0.92, gemini5hReset: '2026-12-13T07:00:00Z' })),
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.92,
+          gemini5hReset: '2026-12-13T07:00:00Z',
+          geminiWeekly: 0.88,
+          geminiWeeklyReset: '2026-12-19T08:00:00Z',
+        }),
+      ),
     });
     assert.equal(anomalyRes.status, 202);
     const anomalyJson = await anomalyRes.json();
@@ -225,9 +266,28 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
     assert.match(sentCalls[1].body.text, /\[Nghi đổi tài khoản\?\]/);
     assert.ok(sentCalls[1].body.reply_markup?.inline_keyboard?.length >= 2);
 
-    // Verify Account 1 was NOT overwritten
+    fakeNowMs += 5 * 60 * 1000;
+    const repeatAnomalyRes = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-key' },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.9,
+          gemini5hReset: '2026-12-13T07:00:00Z',
+          geminiWeekly: 0.87,
+          geminiWeeklyReset: '2026-12-19T08:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(repeatAnomalyRes.status, 202);
+    const repeatJson = await repeatAnomalyRes.json();
+    assert.equal(repeatJson.pendingId, anomalyJson.pendingId);
+    assert.equal(sentCalls.length, 2);
+
+    // Verify Account 1 was NOT overwritten and pending has latest payload
     const state1 = await (await fetch(`${baseUrl}/api/state`)).json();
     assert.equal(state1.pending.length, 1);
+    assert.equal(state1.pending[0].payload.gemini_5h, 0.9);
     assert.equal(state1.accounts[0].latestSnapshot.gemini_5h, 0.08);
 
     // 5. Resolve pending by creating Account 2 (becomes active)
@@ -245,7 +305,7 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
     const acc2 = state2.accounts.find((a) => a.name === 'Account 2');
     assert.equal(acc1.is_active, false);
     assert.equal(acc2.is_active, true);
-    assert.equal(acc2.latestSnapshot.gemini_5h, 0.92);
+    assert.equal(acc2.latestSnapshot.gemini_5h, 0.9);
 
     // 6. History endpoint
     const histRes = await fetch(`${baseUrl}/api/accounts/${acc1.id}/history?range=24h`);
@@ -280,7 +340,7 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
           gemini5h: 0.85,
           gemini5hReset: '2026-12-13T08:00:00Z',
           geminiWeekly: 0.56,
-          geminiWeeklyReset: '2026-12-18T06:46:59Z',
+          geminiWeeklyReset: '2026-12-19T08:00:00Z',
         }),
       ),
     });
@@ -295,7 +355,7 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
           gemini5h: 1.0,
           gemini5hReset: '1970-01-01T00:00:00Z',
           geminiWeekly: 0.52,
-          geminiWeeklyReset: '2026-12-18T06:46:59Z',
+          geminiWeeklyReset: '2026-12-19T08:00:00Z',
         }),
       ),
     });
@@ -308,7 +368,7 @@ test('HTTP + SQLite + Telegram integration flow', async () => {
     assert.equal(sentCalls.length, 4);
 
     // Weekly bucket at 52% (< 99%) still fires when its reset_time passes
-    fakeNowMs = Date.parse('2026-12-18T06:50:00Z');
+    fakeNowMs = Date.parse('2026-12-19T08:05:00Z');
     const weeklyFired = await app.telegram.checkResetReady(app.db, fakeNowMs);
     assert.ok(weeklyFired.some((item) => item.accountId === acc2.id && item.bucketId === 'gemini-weekly'));
   } finally {
@@ -427,7 +487,7 @@ test('Telegram bot commands and inline keyboard callbacks', async () => {
   }
 });
 
-test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, and atomic undo', async () => {
+test('manual bonus reset propagation, HTTP undo, and mid-week 100% revert holds in pending', async () => {
   let fakeNowMs = Date.parse('2026-12-13T02:00:00Z');
   const sentCalls = [];
   const mockFetch = async (url, init) => {
@@ -453,57 +513,17 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
     enableTelegramPolling: false,
   });
 
-  const ctx = {
-    db: app.db,
-    buildState: app.buildState,
-    resolvePending: app.resolvePendingSnapshot,
-    applyBonusReset: app.applyBonusReset,
-    undoBonusReset: app.undoBonusReset,
-    nowFn: () => fakeNowMs,
-  };
-
   const addr = await app.listen(0, '127.0.0.1');
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 1. Unit check: detectAnomaly distinguishes bonus >= 99% (both null & new reset_time) vs mid-range 30->70%
-    const prevSnap = parseFixture({
-      gemini5h: 0.3,
-      gemini5hReset: '2026-12-13T05:00:00Z',
-      claude5h: 0.6,
-      claude5hReset: '2026-12-13T06:00:00Z',
-    });
-    const bonusNewTs = parseFixture({
-      gemini5h: 1.0,
-      gemini5hReset: '2026-12-13T07:00:00Z',
-      claude5h: 0.6,
-      claude5hReset: '2026-12-13T06:00:00Z',
-    });
-    const bonusDetect = detectAnomaly(prevSnap, bonusNewTs, '2026-12-13T02:10:00Z');
-    assert.deepEqual(bonusDetect.bonusResetBuckets, ['gemini-5h']);
-    assert.equal(bonusDetect.nonBonusAnomaly, false);
-
-    const midRangeDetect = detectAnomaly(
-      prevSnap,
-      parseFixture({
-        gemini5h: 0.72,
-        gemini5hReset: '2026-12-13T05:00:00Z',
-        claude5h: 0.6,
-        claude5hReset: '2026-12-13T06:00:00Z',
-      }),
-      '2026-12-13T02:10:00Z',
-    );
-    assert.deepEqual(midRangeDetect.bonusResetBuckets, []);
-    assert.equal(midRangeDetect.nonBonusAnomaly, true);
-
-    // 2. Setup Acc1 (active, depleted Gemini) & Acc2 (inactive, also depleted Gemini & Claude)
     const acc1 = app.db.createAccount({ name: 'Acc 1', isActive: true, createdAt: '2026-12-13T01:00:00Z' });
     const acc2 = app.db.createAccount({ name: 'Acc 2', isActive: false, createdAt: '2026-12-13T01:05:00Z' });
     app.db.insertSnapshot(
       acc1.id,
-      '2026-12-13T01:55:00Z',
+      '2026-12-13T02:10:00Z',
       parseFixture({
-        gemini5h: 0.3,
+        gemini5h: 0.4,
         gemini5hReset: '2026-12-13T05:00:00Z',
         geminiWeekly: 0.5,
         geminiWeeklyReset: '2026-12-18T05:00:00Z',
@@ -513,95 +533,20 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
     );
     app.db.insertSnapshot(
       acc2.id,
-      '2026-12-13T01:50:00Z',
+      '2026-12-13T02:10:00Z',
       parseFixture({
         gemini5h: 0.4,
         gemini5hReset: '2026-12-13T05:00:00Z',
         geminiWeekly: 0.55,
-        geminiWeeklyReset: '2026-12-18T05:00:00Z',
+        geminiWeeklyReset: '2026-12-19T05:00:00Z',
         claude5h: 0.5,
         claude5hReset: '2026-12-13T06:00:00Z',
       }),
     );
 
-    // Neither account explains Gemini 5h >= 99% -> auto-applies bonus reset ONLY to gemini-5h!
-    const autoRes = await fetch(`${baseUrl}/api/ingest`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-key' },
-      body: JSON.stringify(
-        makeUsageFixture({
-          gemini5h: 1.0,
-          gemini5hReset: '1970-01-01T00:00:00Z',
-          geminiWeekly: 0.5,
-          geminiWeeklyReset: '2026-12-18T05:00:00Z',
-          claude5h: 0.6,
-          claude5hReset: '2026-12-13T06:00:00Z',
-        }),
-      ),
-    });
-    assert.equal(autoRes.status, 200);
-    const autoJson = await autoRes.json();
-    assert.equal(autoJson.status, 'bonus_reset');
-    assert.deepEqual(autoJson.buckets, ['gemini-5h']);
-    assert.equal(autoJson.affectedAccounts.length, 2);
-
-    // Acc 2 gets Gemini 5h = 100% (null reset), while its Claude 5h = 0.5 and Gemini Weekly = 0.55 are untouched!
-    const acc2After = app.db.getLatestSnapshot(acc2.id);
-    assert.equal(acc2After.gemini_5h, 1);
-    assert.equal(acc2After.gemini_5h_reset, null);
-    assert.equal(acc2After.gemini_weekly, 0.55);
-    assert.equal(acc2After.claude_5h, 0.5);
-
-    // Telegram alert sent with Undo button bu:<eventId>
-    assert.equal(sentCalls.length, 1);
-    assert.match(sentCalls[0].body.text, /Quà Reset toàn Pool/);
-    assert.equal(sentCalls[0].body.reply_markup.inline_keyboard[0][0].callback_data, `bu:${autoJson.eventId}`);
-
-    // 3. Atomic Undo via Telegram button restores both accounts & creates Pending snapshot
-    await telegram.handleUpdate(
-      {
-        callback_query: {
-          id: 'cb-undo',
-          data: `bu:${autoJson.eventId}`,
-          message: { message_id: 70, chat: { id: 777 } },
-        },
-      },
-      ctx,
-    );
-    assert.equal(app.db.getLatestSnapshot(acc1.id).gemini_5h, 0.3);
-    assert.equal(app.db.getLatestSnapshot(acc2.id).gemini_5h, 0.4);
-    assert.equal(app.db.listPending().length, 1);
-    await fetch(`${baseUrl}/api/pending/${app.db.listPending()[0].id}/resolve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'discard' }),
-    });
-
-    // 4. Ambiguous full-100% case: Acc 2 ALREADY has 1.0 on all 3 -> cannot distinguish from switching to Acc 2;
-    // holds in Pending with pb:<id>
-    app.db.insertSnapshot(
-      acc2.id,
-      '2026-12-13T01:56:00Z',
-      parseFixture({
-        gemini5h: 1.0,
-        gemini5hReset: '1970-01-01T00:00:00Z',
-        geminiWeekly: 1.0,
-        geminiWeeklyReset: '1970-01-01T00:00:00Z',
-        claude5h: 1.0,
-        claude5hReset: '1970-01-01T00:00:00Z',
-      }),
-    );
-    assert.equal(
-      findExplainingAccounts(
-        [{ account: acc2, latestSnapshot: app.db.getLatestSnapshot(acc2.id) }],
-        ['gemini-5h', 'gemini-weekly', '3p-5h'],
-        fakeNowMs,
-      ).length,
-      1,
-    );
-
-    fakeNowMs += 5 * 60 * 1000;
-    const ambigRes = await fetch(`${baseUrl}/api/ingest`, {
+    // Mid-week revert to 100% goes to Pending (no auto bonus reset)
+    fakeNowMs = Date.parse('2026-12-13T02:12:00Z');
+    const revertRes = await fetch(`${baseUrl}/api/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-key' },
       body: JSON.stringify(
@@ -609,41 +554,24 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
           gemini5h: 1.0,
           gemini5hReset: '1970-01-01T00:00:00Z',
           geminiWeekly: 1.0,
-          geminiWeeklyReset: '1970-01-01T00:00:00Z',
-          claude5h: 1.0,
-          claude5hReset: '1970-01-01T00:00:00Z',
+          geminiWeeklyReset: '2026-12-20T02:12:00Z',
         }),
       ),
     });
-    assert.equal(ambigRes.status, 202);
-    const ambigJson = await ambigRes.json();
-    assert.deepEqual(ambigJson.bonusResetBuckets, ['gemini-5h', 'gemini-weekly', '3p-5h']);
+    assert.equal(revertRes.status, 202);
+    const revertJson = await revertRes.json();
+    assert.equal(revertJson.status, 'pending');
+    assert.deepEqual(revertJson.bonusResetBuckets, []);
+    assert.equal(sentCalls.length, 1);
+    assert.match(sentCalls[0].body.text, /\[Nghi đổi tài khoản\?\]/);
 
-    // Resolve ambiguous pending via Telegram pb:<pendingId>
-    await telegram.handleUpdate(
-      {
-        callback_query: {
-          id: 'cb-pb',
-          data: `pb:${ambigJson.pendingId}`,
-          message: { message_id: 71, chat: { id: 777 } },
-        },
-      },
-      ctx,
-    );
-    assert.equal(app.db.listPending().length, 0);
-    assert.equal(app.db.getLatestSnapshot(acc1.id).gemini_5h, 1);
+    // Discard pending, then test Manual HTTP POST /api/bonus-resets (claude preset) + CSRF 415 + HTTP undo
+    await fetch(`${baseUrl}/api/pending/${revertJson.pendingId}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'discard' }),
+    });
 
-    // 5. Consume Claude on both accounts, then test Manual HTTP POST /api/bonus-resets (claude preset) + HTTP undo
-    app.db.insertSnapshot(
-      acc1.id,
-      '2026-12-13T02:10:00Z',
-      parseFixture({ claude5h: 0.6, claude5hReset: '2026-12-13T06:00:00Z' }),
-    );
-    app.db.insertSnapshot(
-      acc2.id,
-      '2026-12-13T02:10:00Z',
-      parseFixture({ claude5h: 0.5, claude5hReset: '2026-12-13T06:00:00Z' }),
-    );
     fakeNowMs = Date.parse('2026-12-13T02:15:00Z');
     const manualRes = await fetch(`${baseUrl}/api/bonus-resets`, {
       method: 'POST',
@@ -671,30 +599,12 @@ test('smart bonus reset auto-detection, per-bucket propagation, ambiguous hold, 
     assert.equal(undoHttpRes.status, 200);
     assert.equal(app.db.getLatestSnapshot(acc1.id).claude_5h, 0.6);
     assert.equal(app.db.getLatestSnapshot(acc2.id).claude_5h, 0.5);
-
-    // 6. Mixed anomaly (Claude mid-range jump 0.6 -> 0.78 + Gemini -> 1.0) hides bonus-reset button
-    fakeNowMs += 5 * 60 * 1000;
-    const mixedRes = await fetch(`${baseUrl}/api/ingest`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-key' },
-      body: JSON.stringify(
-        makeUsageFixture({
-          gemini5h: 1.0,
-          gemini5hReset: '1970-01-01T00:00:00Z',
-          claude5h: 0.78,
-          claude5hReset: '2026-12-13T06:00:00Z',
-        }),
-      ),
-    });
-    assert.equal(mixedRes.status, 202);
-    const mixedJson = await mixedRes.json();
-    assert.deepEqual(mixedJson.bonusResetBuckets, []);
   } finally {
     await app.close();
   }
 });
 
-test('multi-device parallel sync, silent reset_time fingerprint switch, shared account, and partial bonus reset', async () => {
+test('multi-device parallel sync, Gemini Weekly fingerprint switch, pending coalescing, and auto-clear', async () => {
   let fakeNowMs = Date.parse('2026-12-13T02:00:00Z');
   const sentCalls = [];
   const mockFetch = async (url, init) => {
@@ -816,23 +726,9 @@ test('multi-device parallel sync, silent reset_time fingerprint switch, shared a
     });
     assert.equal(devPatch.status, 200);
 
-    // 3. Partial Bonus Reset confirmation via shared Weekly reset_time:
-    // Set Account 2's gemini_5h to 100%, then have PC-Home's gemini_5h jump 45% -> 100% while
-    // keeping Account 1's Gemini Weekly reset_time (2026-12-18T06:00:00Z).
-    // Even though Account 2 already has gemini_5h=100%, shared Weekly reset_time proves it's PC-Home's partial bonus reset!
-    app.db.insertSnapshot(
-      acc2.id,
-      '2026-12-13T02:06:00Z',
-      parseFixture({
-        gemini5h: 1.0,
-        gemini5hReset: '1970-01-01T00:00:00Z',
-        geminiWeekly: 0.8,
-        geminiWeeklyReset: '2026-12-19T06:00:00Z',
-      }),
-    );
-
+    // 3. Silent switch matches ONLY on Gemini Weekly reset_time (matching 5h reset alone is ignored and goes to Pending)
     fakeNowMs += 5 * 60 * 1000;
-    const partialBonus = await fetch(`${baseUrl}/api/ingest`, {
+    const only5hMatch = await fetch(`${baseUrl}/api/ingest`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -841,45 +737,98 @@ test('multi-device parallel sync, silent reset_time fingerprint switch, shared a
       },
       body: JSON.stringify(
         makeUsageFixture({
-          gemini5h: 1.0,
-          gemini5hReset: '1970-01-01T00:00:00Z',
-          geminiWeekly: 0.6,
-          geminiWeeklyReset: '2026-12-18T06:00:00Z',
+          gemini5h: 0.7,
+          gemini5hReset: '2026-12-13T06:30:00Z',
+          geminiWeekly: 0.5,
+          geminiWeeklyReset: '2026-12-20T09:00:00Z',
         }),
       ),
     });
-    assert.equal(partialBonus.status, 200);
-    const pbJson = await partialBonus.json();
-    assert.equal(pbJson.status, 'bonus_reset');
-    assert.deepEqual(pbJson.buckets, ['gemini-5h']);
+    assert.equal(only5hMatch.status, 202);
+    const only5hJson = await only5hMatch.json();
+    assert.equal(only5hJson.status, 'pending');
+    assert.equal(sentCalls.length, 2);
 
-    // 4. Full 100% Bonus Reset propagation followed by Laptop polling 100%/null -> status: saved (no false anomaly)
-    const fullManual = await fetch(`${baseUrl}/api/bonus-resets`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ preset: 'all' }),
-    });
-    assert.equal(fullManual.status, 200);
+    // 4. Legacy duplicate pending rows collapse to 1 on subsequent mismatch and auto-clear when clean poll arrives
+    const pcHomeDev = stateMid.devices.find((d) => d.name === 'PC-Home');
+    app.db.insertPending(
+      '2026-12-13T02:09:00Z',
+      'legacy duplicate',
+      parseFixture({ geminiWeekly: 0.49, geminiWeeklyReset: '2026-12-20T09:00:00Z' }),
+      [],
+      pcHomeDev.id,
+    );
+    assert.equal(app.db.listPending().filter((p) => p.device_id === pcHomeDev.id).length, 2);
 
     fakeNowMs += 5 * 60 * 1000;
-    const laptopAfterFull = await fetch(`${baseUrl}/api/ingest`, {
+    const coalesced = await fetch(`${baseUrl}/api/ingest`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': 'secret-key',
-        'X-Device-Name': encodeURIComponent('Laptop Cá Nhân'),
+        'X-Device-Name': encodeURIComponent('PC-Home'),
       },
       body: JSON.stringify(
         makeUsageFixture({
-          gemini5h: 1.0,
-          gemini5hReset: '1970-01-01T00:00:00Z',
-          geminiWeekly: 1.0,
-          geminiWeeklyReset: '1970-01-01T00:00:00Z',
+          gemini5h: 0.68,
+          gemini5hReset: '2026-12-13T06:30:00Z',
+          geminiWeekly: 0.48,
+          geminiWeeklyReset: '2026-12-20T09:00:00Z',
         }),
       ),
     });
-    assert.equal(laptopAfterFull.status, 200);
-    assert.equal((await laptopAfterFull.json()).status, 'saved');
+    assert.equal(coalesced.status, 202);
+    assert.equal(app.db.listPending().filter((p) => p.device_id === pcHomeDev.id).length, 1);
+    assert.equal(sentCalls.length, 2);
+
+    // Clean poll matching Account 1 auto-clears PC-Home's pending row
+    fakeNowMs += 5 * 60 * 1000;
+    const cleanRecovery = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-Home'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          gemini5h: 0.42,
+          gemini5hReset: '2026-12-13T05:00:00Z',
+          geminiWeekly: 0.59,
+          geminiWeeklyReset: '2026-12-18T06:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(cleanRecovery.status, 200);
+    assert.equal((await cleanRecovery.json()).status, 'saved');
+    assert.equal(app.db.listPending().filter((p) => p.device_id === pcHomeDev.id).length, 0);
+
+    // 5. Switching device dropdown via PATCH /api/devices/:id auto-clears open pending for that device
+    fakeNowMs += 5 * 60 * 1000;
+    const pendingBeforeDropdown = await fetch(`${baseUrl}/api/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': 'secret-key',
+        'X-Device-Name': encodeURIComponent('PC-Home'),
+      },
+      body: JSON.stringify(
+        makeUsageFixture({
+          geminiWeekly: 0.4,
+          geminiWeeklyReset: '2026-12-21T09:00:00Z',
+        }),
+      ),
+    });
+    assert.equal(pendingBeforeDropdown.status, 202);
+    assert.equal(app.db.listPending().filter((p) => p.device_id === pcHomeDev.id).length, 1);
+
+    const dropdownSwitch = await fetch(`${baseUrl}/api/devices/${pcHomeDev.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeAccountId: acc2.id }),
+    });
+    assert.equal(dropdownSwitch.status, 200);
+    assert.equal(app.db.listPending().filter((p) => p.device_id === pcHomeDev.id).length, 0);
   } finally {
     await app.close();
   }
@@ -929,31 +878,10 @@ test('review regressions: untouched fingerprint switch, 98% bonus reset, validat
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 1. 98% -> 100%/null is bonusResetBuckets (nonBonusAnomaly: false), whereas 0.98 -> 0.99 shifted non-null reset is nonBonusAnomaly: true
-    const nearFullPrev = parseFixture({
-      gemini5h: 0.98,
-      gemini5hReset: '2026-12-13T05:00:00Z',
-    });
-    const revertNullNext = parseFixture({
-      gemini5h: 1.0,
-      gemini5hReset: '1970-01-01T00:00:00Z',
-    });
-    const res98Bonus = detectAnomaly(nearFullPrev, revertNullNext, '2026-12-13T02:05:00Z');
-    assert.deepEqual(res98Bonus.bonusResetBuckets, ['gemini-5h']);
-    assert.equal(res98Bonus.nonBonusAnomaly, false);
-
-    const shiftedNonNullNext = parseFixture({
-      gemini5h: 0.99,
-      gemini5hReset: '2026-12-13T06:00:00Z',
-    });
-    const res98Shift = detectAnomaly(nearFullPrev, shiftedNonNullNext, '2026-12-13T02:05:00Z');
-    assert.deepEqual(res98Shift.bonusResetBuckets, []);
-    assert.equal(res98Shift.nonBonusAnomaly, true);
-
-    // 2. resolveBonusBucketIds({ buckets: [] }) throws ValidationError
+    // 1. resolveBonusBucketIds({ buckets: [] }) throws ValidationError
     assert.throws(() => resolveBonusBucketIds({ buckets: [] }), ValidationError);
 
-    // 3. Setup Acc 1 (untouched 1.0/null) & Acc 2 (active reset_time 06:00Z), PC-A bound to Acc 1
+    // 2. Setup Acc 1 (untouched 1.0/null) & Acc 2 (active reset_time 06:00Z), PC-A bound to Acc 1
     const acc1 = app.db.createAccount({ name: 'Acc 1', isActive: true, createdAt: '2026-12-13T01:00:00Z' });
     const acc2 = app.db.createAccount({ name: 'Acc 2', isActive: false, createdAt: '2026-12-13T01:05:00Z' });
     app.db.insertSnapshot(acc1.id, '2026-12-13T01:55:00Z', parseFixture({ gemini5h: 1.0, gemini5hReset: '1970-01-01T00:00:00Z', geminiWeekly: 1.0, geminiWeeklyReset: '1970-01-01T00:00:00Z' }));

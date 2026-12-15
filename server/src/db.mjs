@@ -133,6 +133,16 @@ export function openDb(dbPath) {
     insertPending: conn.prepare(
       'INSERT INTO pending_snapshots (polled_at, reason, payload_json, bonus_buckets_json, device_id) VALUES (?, ?, ?, ?, ?)',
     ),
+    getLatestPendingByDevice: conn.prepare(
+      'SELECT id FROM pending_snapshots WHERE device_id = ? ORDER BY id DESC LIMIT 1',
+    ),
+    updatePending: conn.prepare(
+      'UPDATE pending_snapshots SET polled_at = ?, reason = ?, payload_json = ?, bonus_buckets_json = ? WHERE id = ?',
+    ),
+    deleteOtherPendingByDevice: conn.prepare(
+      'DELETE FROM pending_snapshots WHERE device_id = ? AND id != ?',
+    ),
+    deletePendingByDevice: conn.prepare('DELETE FROM pending_snapshots WHERE device_id = ?'),
     listPending: conn.prepare(`
       SELECT p.id, p.polled_at, p.reason, p.payload_json, p.bonus_buckets_json, p.device_id,
              d.name AS device_name, d.active_account_id AS device_active_account_id
@@ -373,6 +383,27 @@ export function openDb(dbPath) {
       const bonusJson = Array.isArray(bonusBuckets) && bonusBuckets.length > 0 ? JSON.stringify(bonusBuckets) : null;
       const res = stmts.insertPending.run(polledAt, reason, JSON.stringify(payload), bonusJson, deviceId);
       return Number(res.lastInsertRowid);
+    },
+
+    upsertPendingForDevice(deviceId, polledAt, reason, payload) {
+      return runInTransaction(() => {
+        const payloadJson = JSON.stringify(payload);
+        if (deviceId != null) {
+          const existing = stmts.getLatestPendingByDevice.get(deviceId);
+          if (existing) {
+            stmts.updatePending.run(polledAt, reason, payloadJson, null, existing.id);
+            stmts.deleteOtherPendingByDevice.run(deviceId, existing.id);
+            return { id: existing.id, created: false };
+          }
+        }
+        const res = stmts.insertPending.run(polledAt, reason, payloadJson, null, deviceId);
+        return { id: Number(res.lastInsertRowid), created: true };
+      });
+    },
+
+    deletePendingByDevice(deviceId) {
+      if (deviceId == null) return 0;
+      return Number(stmts.deletePendingByDevice.run(deviceId).changes);
     },
 
     listPending() {

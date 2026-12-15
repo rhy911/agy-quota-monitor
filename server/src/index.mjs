@@ -6,7 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { detectAnomaly, findExplainingAccounts, findFingerprintMatch, sharesNonNullResetTime } from './anomaly.mjs';
+import { detectAnomaly, findFingerprintMatch, hasSameGeminiWeeklyReset } from './anomaly.mjs';
 import { computeAccountBurnRates } from './burn-rate.mjs';
 import { openDb } from './db.mjs';
 import { createTelegramNotifier } from './telegram.mjs';
@@ -191,6 +191,7 @@ export function createServerApp(options = {}) {
 
   async function saveAndRespond(res, device, account, prevSnap, polledAt, parsed, status = 'saved') {
     const snapshotId = db.insertSnapshot(account.id, polledAt, parsed);
+    db.deletePendingByDevice(device.id);
     if (prevSnap) {
       try {
         await telegram.checkNaturalResetOnIngest(db, account, prevSnap, parsed, nowFn());
@@ -519,8 +520,8 @@ export function createServerApp(options = {}) {
         const prev = assignedAccount ? db.getLatestSnapshot(assignedAccount.id) : null;
         const anomaly = assignedAccount ? detectAnomaly(prev, parsed, polledAt) : null;
 
-        // Fast path: assigned account confirmed by shared non-null reset_time and no anomaly
-        if (assignedAccount && !anomaly.isAnomaly && sharesNonNullResetTime(prev, parsed)) {
+        // Fast path: assigned account confirmed by matching active Gemini Weekly reset_time
+        if (assignedAccount && !anomaly.isAnomaly && hasSameGeminiWeeklyReset(prev, parsed, polledAt)) {
           return saveAndRespond(res, device, assignedAccount, prev, polledAt, parsed, 'saved');
         }
 
@@ -529,7 +530,7 @@ export function createServerApp(options = {}) {
           .filter((a) => a.id !== assignedAccount?.id)
           .map((account) => ({ account, latestSnapshot: db.getLatestSnapshot(account.id) }));
 
-        // 1. Silent reset_time fingerprint match across other accounts (even when assignedAccount is untouched/post-bonus-reset)
+        // 1. Silent Gemini Weekly reset_time fingerprint match across other accounts
         const matched = findFingerprintMatch(otherAccounts, parsed, polledAt);
         if (matched) {
           db.setDeviceActiveAccount(device.id, matched.id);
@@ -541,49 +542,24 @@ export function createServerApp(options = {}) {
           return saveAndRespond(res, device, assignedAccount, prev, polledAt, parsed, 'saved');
         }
 
-        // 3. Smart Bonus Reset (including partial reset confirmed by shared reset_time on other buckets)
-        if (assignedAccount && anomaly?.bonusResetBuckets.length > 0 && !anomaly.nonBonusAnomaly) {
-          const sameAccountConfirmed = sharesNonNullResetTime(prev, parsed);
-          const explainers = sameAccountConfirmed
-            ? []
-            : findExplainingAccounts(otherAccounts, anomaly.bonusResetBuckets, nowFn());
-
-          if (explainers.length === 0) {
-            const br = await applyBonusReset({
-              bucketIds: anomaly.bonusResetBuckets,
-              source: 'auto',
-              activeAccount: assignedAccount,
-              activePayload: parsed,
-              polledAt,
-              deviceId: device.id,
-            });
-            return sendJson(res, 200, {
-              status: 'bonus_reset',
-              deviceName: device.name,
-              eventId: br.event.id,
-              buckets: anomaly.bonusResetBuckets,
-              affectedAccounts: br.affectedAccounts,
-            });
-          }
-        }
-
-        // 4. Device-scoped Pending
-        const bonusBuckets = !assignedAccount || anomaly?.nonBonusAnomaly ? [] : (anomaly?.bonusResetBuckets ?? []);
+        // 3. Device-scoped coalesced Pending (1 open pending & 1 Telegram alert per incident)
         const reasons = assignedAccount ? anomaly.reasons : [`Thiết bị mới "${device.name}" chưa gắn tài khoản`];
         const reasonText = reasons.join('; ');
-        const pendingId = db.insertPending(polledAt, reasonText, parsed, bonusBuckets, device.id);
-        try {
-          await telegram.notifyAnomaly(db, {
-            pendingId,
-            activeAccountName: assignedAccount?.name ?? '(chưa gắn)',
-            reasons,
-            accounts: db.listAccounts(),
-            bonusBuckets,
-            deviceName: device.name,
-            canConfirmActive: Boolean(assignedAccount),
-          });
-        } catch (err) {
-          console.error('[telegram] anomaly notify failed:', err.message);
+        const { id: pendingId, created } = db.upsertPendingForDevice(device.id, polledAt, reasonText, parsed);
+        if (created) {
+          try {
+            await telegram.notifyAnomaly(db, {
+              pendingId,
+              activeAccountName: assignedAccount?.name ?? '(chưa gắn)',
+              reasons,
+              accounts: db.listAccounts(),
+              bonusBuckets: [],
+              deviceName: device.name,
+              canConfirmActive: Boolean(assignedAccount),
+            });
+          } catch (err) {
+            console.error('[telegram] anomaly notify failed:', err.message);
+          }
         }
         broadcastState();
         return sendJson(res, 202, {
@@ -591,7 +567,7 @@ export function createServerApp(options = {}) {
           deviceName: device.name,
           pendingId,
           reasons,
-          bonusResetBuckets: bonusBuckets,
+          bonusResetBuckets: [],
         });
       }
 
@@ -680,6 +656,7 @@ export function createServerApp(options = {}) {
           }
           const updated = db.setDeviceActiveAccount(deviceId, nextAccountId);
           if (!updated) return sendJson(res, 404, { error: 'Device not found' });
+          db.deletePendingByDevice(deviceId);
           broadcastState();
           return sendJson(res, 200, { device: updated });
         }
